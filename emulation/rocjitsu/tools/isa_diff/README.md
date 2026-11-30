@@ -834,6 +834,8 @@ switch for the stricter reading.
     - VCC, M0 and SCC are undefined at every entry.
     - Defaults: callable functions 32 VGPRs and 30 SGPRs; kernels v0-v2 and their
       descriptor's user + system SGPR count; raw words treat everything as defined.
+      `rj_isa_diff_pr` gives a kernel v0 alone on targets that pack the workitem IDs
+      into it (`FeaturePackedTID`: gfx90a, gfx94x/gfx950, GFX11, GFX12, GFX12.5).
   - **Analysis.** A forward may-written analysis finds the VGPRs and scalar locations a
     region reads that no path from the entry has written. Contract fields:
     `vgpr_undef_old`, `vgpr_undef_new`, `undef_old`, `undef_new`.

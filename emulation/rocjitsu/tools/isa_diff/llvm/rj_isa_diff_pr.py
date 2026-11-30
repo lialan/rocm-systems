@@ -610,6 +610,15 @@ ARG_ATTR = re.compile(
 )
 
 
+def packed_tid(cpu):
+    """A kernel on @p cpu receives its workitem IDs packed into v0 (10 bits each):
+    FeaturePackedTID in GCNFeatures.td (gfx90a, gfx94x/gfx950, GFX11, GFX12, GFX12.5,
+    GFX13). Older targets use v0, v1 and v2."""
+    return cpu == "gfx90a" or cpu.startswith(
+        ("gfx94", "gfx95", "gfx11", "gfx12", "gfx13")
+    )
+
+
 def argument_vgprs(define, limit=32):
     """VGPRs the non-inreg arguments occupy (v0..), or None if a type is not sized."""
     m = re.search(r"@[^(]+\((.*)\)[^)]*$", define)
@@ -1373,9 +1382,14 @@ def collect(
                     if kernel
                     else shader_ret[2] if shader else return_masks(define, ret)
                 )
-                # Defined VGPRs at the entry: kernels v0-v2 (workitem IDs), functions
-                # their VGPR arguments; the rest is undefined until written.
-                ev = 3 if kernel else argument_vgprs(define, 136 if shader else 32)
+                # Defined VGPRs at the entry: kernels their workitem IDs (v0 when
+                # packed, else v0-v2), functions their VGPR arguments; the rest is
+                # undefined until written.
+                ev = (
+                    (1 if packed_tid(target) else 3)
+                    if kernel
+                    else argument_vgprs(define, 136 if shader else 32)
+                )
                 if shader and ev is not None and cc == "amdgpu_cs":
                     ev = max(ev, 3)  # workitem IDs
                 # Kernels: user (at most 16) and system (at most 5) SGPRs.

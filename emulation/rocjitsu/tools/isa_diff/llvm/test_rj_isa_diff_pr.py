@@ -447,6 +447,20 @@ def main():
         ):
             if drv.shift_may_be_poison(body) != want_poison:
                 failures.append(f"shift_may_be_poison({body!r}) != {want_poison}")
+        # Kernels get their workitem IDs packed into v0 from gfx90a on (not GFX10).
+        for cpu, want_packed in (
+            ("gfx908", False),
+            ("gfx90a", True),
+            ("gfx942", True),
+            ("gfx950", True),
+            ("gfx1030", False),
+            ("gfx1100", True),
+            ("gfx1151", True),
+            ("gfx1200", True),
+            ("gfx1250", True),
+        ):
+            if drv.packed_tid(cpu) != want_packed:
+                failures.append(f"packed_tid({cpu}) != {want_packed}")
         # The target from a subarch triple, with or without the vendor and OS parts.
         for run_line, want_target in (
             ("llc -mtriple=amdgpu10.10 < %s | FileCheck %s", "gfx1010"),
