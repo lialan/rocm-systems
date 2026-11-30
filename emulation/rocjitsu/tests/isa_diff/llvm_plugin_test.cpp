@@ -2237,6 +2237,61 @@ TEST(IsaDiffLanes, CallableFunctionLanes) {
   std::filesystem::remove_all(dir);
 }
 
+TEST(IsaDiffLanes, ReturnKeepsTheCallersInactiveLanes) {
+  const std::string dir = temp_dir("fi_return");
+  PairOptions o;
+  o.mcpu = "gfx1030";
+  o.wave_size = 32;
+  o.entry_vgprs = 2;
+  o.return_vgprs = 1;
+  auto fn = [](const std::vector<std::string> &ops) { return target_fn("gfx1030", ops); };
+  // Writes v1 on the lanes outside the entry EXEC only (EXEC inverted around it).
+  const std::vector<std::string> clobber_v1 = {"s_not_b32 exec_lo, exec_lo", "v_mov_b32_e32 v1, 0",
+                                               "s_not_b32 exec_lo, exec_lo"};
+  auto with = [](std::vector<std::string> a, const std::vector<std::string> &b) {
+    a.insert(a.end(), b.begin(), b.end());
+    return a;
+  };
+  // Caller-saved v1 is no return value, but the caller gets its inactive lanes back.
+  const std::string old_s = fn({"v_add_nc_u32_e32 v0, v0, v1"});
+  const std::string new_s = fn(with(clobber_v1, {"v_add_nc_u32_e32 v0, v0, v1"}));
+  const Json report = report_of(dir, "f", old_s, new_s, o);
+  ASSERT_TRUE(report.is_object());
+  EXPECT_EQ(report["overall"]["test_status"].as_string(), "LOCAL_MISMATCH");
+  EXPECT_NE(mismatch_details(report).find("outside EXEC"), std::string::npos)
+      << mismatch_details(report);
+  auto data = case_of(dir, "f", old_s, new_s, o);
+  ASSERT_TRUE(data && !data->regions.empty());
+  EXPECT_TRUE(data->regions[0].contract.vkeep_inactive.test(1));
+  // The same for the return value's inactive lanes.
+  EXPECT_EQ(verdict_of(dir, "f", fn({"v_add_nc_u32_e32 v0, 1, v0"}),
+                       fn({"s_not_b32 exec_lo, exec_lo", "v_mov_b32_e32 v0, 0",
+                           "s_not_b32 exec_lo, exec_lo", "v_add_nc_u32_e32 v0, 1, v0"}),
+                       o),
+            "LOCAL_MISMATCH/ESTABLISHED");
+  // Both sides write the same values there: new matches old.
+  EXPECT_EQ(verdict_of(dir, "f", fn(with(clobber_v1, {"v_add_nc_u32_e32 v0, v0, v1"})),
+                       fn(with(clobber_v1, {"v_add_nc_u32_e32 v0, v1, v0"})), o),
+            "NO_MISMATCH_FOUND/ESTABLISHED");
+  // EXEC is written after the region: lanes outside it there may still change, so this exit
+  // does not keep them (a later exit does).
+  auto later = [&](const std::vector<std::string> &ops) {
+    return fn(with(ops, {"s_and_saveexec_b32 s12, s4", "v_add_nc_u32_e32 v0, 2, v0",
+                         "s_mov_b32 exec_lo, s12"}));
+  };
+  auto mid = case_of(dir, "f", later({"v_add_nc_u32_e32 v0, v0, v1"}),
+                     later({"v_add_nc_u32_e32 v0, v1, v0"}), o);
+  ASSERT_TRUE(mid && !mid->regions.empty());
+  EXPECT_TRUE(mid->regions[0].contract.vkeep_inactive.none());
+  // A kernel has no caller.
+  const LaneTarget t = kLaneTargets[0];
+  auto kern = case_of(dir, "f", lane_kernel(t, {"v_add_nc_u32_e32 v0, v0, v1"}),
+                      lane_kernel(t, {"v_add_nc_u32_e32 v0, v1, v0"}), lane_kernel_options(t));
+  ASSERT_TRUE(kern && !kern->regions.empty());
+  EXPECT_TRUE(kern->regions[0].contract.vkeep_inactive.none());
+  std::filesystem::remove_all(dir);
+}
+
 TEST(IsaDiffLanes, DerivedUndefinedValueStaysMasked) {
   const std::string dir = temp_dir("fi_derived");
   const LaneTarget t = kLaneTargets[0];

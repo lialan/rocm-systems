@@ -563,10 +563,22 @@ it under `artifacts.*.callable_function`.
   - the callee-saved SGPRs s30-s39, s48-s55, s64-s71, s80-s87, s96-s105 (s96-s101 on GFX9; with the return
     address, stack and frame pointers);
   - the callee-saved VGPRs v40-v47, v56-v63, ..., v248-v255, on every lane;
+  - the lanes of every VGPR that were inactive at the call site (AMDGPUUsage: "Lanes of
+    all VGPRs that are inactive at the call site" are preserved), return values and
+    caller-saved VGPRs included;
   - EXEC.
 
   Caller-saved registers (s0-s29, v0-v39 beyond the return value, VCC, M0, SCC) are
-  dead after the return. A rewrite that clobbers a callee-saved register is a mismatch.
+  dead after the return, apart from those inactive lanes. A rewrite that clobbers a
+  callee-saved register is a mismatch.
+- **Inactive lanes at a return.** Where nothing after a region's exit writes EXEC or a lane
+  outside it (no lane write such as `v_writelane`, no unknown effect), the lanes outside
+  EXEC there are the ones the caller gets back (`vgpr_keep_inactive`, every VGPR in the
+  region's range). Each side is compared with its own input: where old keeps such a lane
+  new must keep it, and where old writes one (a whole-wave restore) new must write the
+  same value. Exits followed by EXEC writes do not check this, since the lanes may still
+  change there (a whole-wave save before a restore); a later exit, or the whole function,
+  does.
 - **Entry.** Both sides enter with the same caller state, so the composition check starts
   from full equality, as for a kernel. MODE at entry is `--function-mode` (default
   `0x3f0`: LLVM's default function mode, denormals kept, DX10_CLAMP and IEEE on).

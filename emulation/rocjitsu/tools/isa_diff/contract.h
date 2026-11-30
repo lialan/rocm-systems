@@ -50,9 +50,10 @@ struct Constraint {
 /// end of the region, else the PC a branch leaves to) and what is compared there.
 struct RegionExit {
   uint64_t old_pc = 0, new_pc = 0;
-  LocSet observable; ///< Live at the exit target (either side).
-  VSet vobservable;  ///< VGPRs live there.
-  VSet vactive_only; ///< Compared on active lanes only (see RegionContract::vactive_only).
+  LocSet observable;   ///< Live at the exit target (either side).
+  VSet vobservable;    ///< VGPRs live there.
+  VSet vactive_only;   ///< Compared on active lanes only (see RegionContract::vactive_only).
+  VSet vkeep_inactive; ///< See RegionContract::vkeep_inactive.
   bool operator==(const RegionExit &) const = default;
 };
 
@@ -116,6 +117,11 @@ struct RegionContract {
   /// changes after the exit and nothing reads an inactive lane again (both sides), and the
   /// callee need not preserve them (not callee-saved).
   VSet vactive_only;
+  /// A callable function's VGPRs whose lanes outside EXEC at the exit reach its caller
+  /// unchanged (nothing after the exit writes EXEC or such a lane). The caller gets back
+  /// every VGPR's lanes that were inactive at the call site, so where old keeps such a lane
+  /// new must keep it, and where old writes one new must write the same value.
+  VSet vkeep_inactive;
   VSet vwrites_old, vwrites_new; ///< Effect model for VGPRs.
   VSet vrange;                   ///< v0..v{vgpr_count-1} (planner only; not serialised).
   VSet vwide_reads;              ///< First register of 64-bit VGPR sources.

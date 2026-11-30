@@ -863,6 +863,9 @@
               },
               "vgpr_active_lanes_only": {
                 "type": "string"
+              },
+              "vgpr_keep_inactive": {
+                "type": "string"
               }
             },
             "additionalProperties": false
@@ -882,6 +885,10 @@
         "vgpr_active_lanes_only": {
           "type": "string",
           "description": "Observable VGPRs compared on the lanes active in EXEC at the exit only: EXEC never changes after the exit, nothing reads an inactive lane again, and they are not callee-saved."
+        },
+        "vgpr_keep_inactive": {
+          "type": "string",
+          "description": "A callable function's VGPRs whose lanes outside EXEC at the exit reach the caller unchanged: where old keeps such a lane, new must keep it; where old writes one, new must write the same value. Absent when empty."
         },
         "vgpr_exit_masks": {
           "type": "object",

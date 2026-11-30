@@ -276,6 +276,13 @@ bool is_kernel(const KernelModel &om, const KernelModel &nm) {
          om.insts().back().mnemonic == "s_endpgm" && nm.insts().back().mnemonic == "s_endpgm";
 }
 
+/// A callable function of the C or gfx convention (not a kernel listed without its
+/// descriptor): it must return the lanes inactive at the call site of every VGPR.
+bool keeps_caller_lanes(const KernelModel &om, const KernelModel &nm) {
+  return om.artifact().callable && om.artifact().calling_convention != "shader" &&
+         !is_kernel(om, nm);
+}
+
 /// The control flow of instructions [b, e) on one side: one entry (b), direct branches
 /// only (and an early s_endpgm when the region reaches the final one). Sets @p exits to the
 /// instruction indices control can leave to (e: falling off the end) and @p branches when
@@ -529,6 +536,14 @@ RegionPair build_region(const KernelModel &om, const KernelModel &nm, const Cand
       const VSet csr = om.callee_saved_vgprs() | nm.callee_saved_vgprs();
       k.vactive_only = k.vobservable & ~csr;
     }
+    // A callable function returns every VGPR's lanes that were inactive at the call site
+    // unchanged. Where nothing after the exit writes EXEC or such a lane, those at the exit
+    // are what the caller gets: keep them relative to each side's own input.
+    auto final_lanes = [](const KernelModel &m, const Span &s) {
+      return s.begin < s.end ? m.inactive_final_after(s.end - 1) : m.inactive_final_before(s.cut);
+    };
+    if (keeps_caller_lanes(om, nm) && final_lanes(om, c.o) && final_lanes(nm, c.n))
+      k.vkeep_inactive = range;
     k.vwrites_old = union_vwrites(om, c.o);
     k.vwrites_new = union_vwrites(nm, c.n);
     k.vrange = range;
@@ -541,6 +556,12 @@ RegionPair build_region(const KernelModel &om, const KernelModel &nm, const Cand
                       "; new-only: " + format_vgprs(vout_new & ~vout_old) +
                       "); identity R_out is not justified";
     }
+    if (k.vkeep_inactive.any())
+      k.sources.push_back({"lanes outside EXEC at the exit reach the caller unchanged (nothing "
+                           "after it writes EXEC or such a lane): a callable function keeps "
+                           "every VGPR's lanes inactive at the call site, so new keeps them "
+                           "where old does and writes old's values where old writes",
+                           "AMDGPU calling convention; KernelModel inactive_final"});
     k.sources.push_back({"vector registers v0.." + vgpr_name(k.vgpr_count - 1) +
                              " are tracked on all 64 lanes; vgpr_entry_equal/vgpr_observable "
                              "come from VGPR liveness, in which a write never kills (lanes "
@@ -762,6 +783,9 @@ RegionPair build_region(const KernelModel &om, const KernelModel &nm, const Cand
       ex.vobservable = vo | vn;
       if (om.exec_stable_before(to) && nm.exec_stable_before(tn))
         ex.vactive_only = ex.vobservable & ~csr;
+      if (keeps_caller_lanes(om, nm) && om.inactive_final_before(to) &&
+          nm.inactive_final_before(tn))
+        ex.vkeep_inactive = vrange;
       if (region.status == RegionStatus::Ready && (lo != ln || vo != vn)) {
         region.status = RegionStatus::Inconclusive;
         region.reason = "INCONCLUSIVE_MAPPING: continuation liveness differs at the exit to " +

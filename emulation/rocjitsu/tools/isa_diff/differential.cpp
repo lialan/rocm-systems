@@ -387,6 +387,7 @@ std::string compare_pair(const RegionPair &region, const MachineState &init_old,
   const LocSet &observable = exit ? exit->observable : k.observable;
   const VSet &vobservable = exit ? exit->vobservable : k.vobservable;
   const VSet &vactive_only = exit ? exit->vactive_only : k.vactive_only;
+  const VSet &vkeep = exit ? exit->vkeep_inactive : k.vkeep_inactive;
   // Effect model: execution must not write anything the model did not declare.
   const LocSet extra_old = differing_locs(init_old, final_old) & ~k.declared_writes_old;
   const LocSet extra_new = differing_locs(init_new, final_new) & ~k.declared_writes_new;
@@ -518,6 +519,62 @@ std::string compare_pair(const RegionPair &region, const MachineState &init_old,
     }
     vdiff.set(r);
   }
+  // Lanes outside EXEC the caller gets back (vkeep_inactive): where old keeps one, new must
+  // keep it (each relative to its own input); where old writes one, new must write the same
+  // value (NaN equivalence and the undef mask apply as above).
+  std::string keep_detail;
+  if (vkeep.any()) {
+    const Target t = k.gpu().value_or(Target{});
+    const uint64_t exec =
+        uint64_t{final_old.get(kLocExecLo)} |
+        (t.wave_size == 64 ? uint64_t{final_old.get(kLocExecHi)} << 32 : uint64_t{0});
+    const uint64_t outside = ~exec & (t.wave_size == 64 ? ~uint64_t{0} : 0xffffffffull);
+    const unsigned nk = std::min({nv, init_old.vgpr_count, init_new.vgpr_count});
+    for (unsigned r = 0; r < nk; ++r) {
+      if (!vkeep.test(r) || vdiff.test(r))
+        continue;
+      unsigned lanes = 0, lane0 = 0;
+      for (unsigned lane = 0; lane < kWaveLanes; ++lane) {
+        if (!(outside >> lane & 1u))
+          continue;
+        const uint32_t ai = init_old.vget(r, lane), ao = final_old.vget(r, lane);
+        const uint32_t bi = init_new.vget(r, lane), bo = final_new.vget(r, lane);
+        if (ao == ai) {
+          if (bo == bi)
+            continue;
+        } else {
+          uint32_t d = ao ^ bo;
+          if (!d)
+            continue;
+          if (!cfg.strict_nan &&
+              !(d &= nan_residual(ao, bo, final_old.fp_tag(r, lane), final_new.fp_tag(r, lane)))) {
+            st.nan = true;
+            continue;
+          }
+          if (undef && size_t{r} * kWaveLanes + lane < undef->vgpr.size() &&
+              !(d & ~undef->vgpr[size_t{r} * kWaveLanes + lane])) {
+            note_mask(*undef, st, undef->exact_lane(r, lane));
+            continue;
+          }
+        }
+        if (!lanes++)
+          lane0 = lane;
+      }
+      if (!lanes)
+        continue;
+      if (keep_detail.empty()) {
+        const uint32_t ai = init_old.vget(r, lane0), ao = final_old.vget(r, lane0);
+        keep_detail = vgpr_name(r) + " lane " + std::to_string(lane0) +
+                      " outside EXEC (the caller gets it back): " +
+                      (ao == ai ? "old keeps it, new changes " + hex32(init_new.vget(r, lane0)) +
+                                      " to " + hex32(final_new.vget(r, lane0))
+                                : "old writes " + hex32(ao) + ", new leaves " +
+                                      hex32(final_new.vget(r, lane0))) +
+                      " (" + std::to_string(lanes) + " lanes differ)";
+      }
+      vdiff.set(r);
+    }
+  }
   // Memory: every byte either side stored.
   std::vector<uint64_t> mdiff;
   for (uint64_t x : differing_memory(final_old, final_new)) {
@@ -560,7 +617,9 @@ std::string compare_pair(const RegionPair &region, const MachineState &init_old,
   }
   if (diff.none() && vdiff.any()) {
     m.vlocs = vdiff;
-    if (first_r < nv)
+    if (!keep_detail.empty() && !vdiff.test(first_r))
+      m.detail = "first observable difference " + keep_detail;
+    else if (first_r < nv)
       m.detail = "first observable difference " + vgpr_name(first_r) + " lane " +
                  std::to_string(first_lane) + ": old " +
                  hex32(final_old.vget(first_r, first_lane)) + " new " +

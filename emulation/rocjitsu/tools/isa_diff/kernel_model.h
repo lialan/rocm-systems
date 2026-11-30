@@ -212,6 +212,12 @@ public:
   [[nodiscard]] bool exec_stable_after(size_t i) const { return exec_stable_after_[i]; }
   /// The same from right before instruction @p i.
   [[nodiscard]] bool exec_stable_before(size_t i) const { return exec_stable_before_[i]; }
+  /// From right after instruction @p i to every exit of the kernel or function, nothing
+  /// writes EXEC or a lane outside it (no lane write: wide_vwrites; no unknown effect or
+  /// successor). The lanes outside EXEC there are the ones the caller gets back.
+  [[nodiscard]] bool inactive_final_after(size_t i) const { return inactive_final_after_[i]; }
+  /// The same from right before instruction @p i.
+  [[nodiscard]] bool inactive_final_before(size_t i) const { return inactive_final_before_[i]; }
   /// EXEC right before instruction @p i is the entry EXEC on every path (written by no
   /// instruction on any path from the entry; false when that is not analysed).
   [[nodiscard]] bool exec_is_entry_before(size_t i) const {
@@ -266,6 +272,7 @@ private:
   std::vector<LocSet> taint_before_;
   std::vector<PendingState> pending_before_;
   std::vector<bool> exec_stable_after_, exec_stable_before_;
+  std::vector<bool> inactive_final_after_, inactive_final_before_;
   /// VGPRs instruction i overwrites on every lane anyone reads again: a full-width write
   /// under an EXEC that never changes afterwards (callable functions: not callee-saved).
   std::vector<VSet> vkill_;

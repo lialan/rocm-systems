@@ -963,29 +963,39 @@ void KernelModel::compute_exec_stability() {
   const size_t n = insts_.size();
   exec_stable_after_.assign(n, false);
   exec_stable_before_.assign(n, false);
+  inactive_final_after_.assign(n, false);
+  inactive_final_before_.assign(n, false);
   if (n == 0)
     return;
   LocSet exec;
   exec.set(kLocExecLo);
   exec.set(kLocExecHi);
-  // Greatest fixpoint: start from "stable" everywhere and remove what reaches a change.
-  std::vector<bool> block_in(blocks_.size(), true);
+  // Greatest fixpoints: start from "stable" ("final") everywhere and remove what reaches
+  // a change.
+  std::vector<bool> block_in(blocks_.size(), true), final_in(blocks_.size(), true);
   bool changed = true;
   for (unsigned round = 0; changed && round < 4096; ++round) {
     changed = false;
     for (size_t bi = blocks_.size(); bi-- > 0;) {
       const BlockInfo &b = blocks_[bi];
-      bool stable = !b.unknown_successor;
-      for (uint32_t s : b.successors)
+      bool stable = !b.unknown_successor, fin = !b.unknown_successor;
+      for (uint32_t s : b.successors) {
         stable = stable && block_in[s];
+        fin = fin && final_in[s];
+      }
       for (size_t i = b.end; i-- > b.first;) {
         exec_stable_after_[i] = stable;
+        inactive_final_after_[i] = fin;
         const InstRef &r = insts_[i];
-        stable = stable && !(r.fx.writes & exec).any() && !crosses_lanes(r);
+        const bool writes_exec = (r.fx.writes & exec).any();
+        stable = stable && !writes_exec && !crosses_lanes(r);
+        fin = fin && !writes_exec && !r.fx.unknown_effect && wide_vwrites(r).none();
         exec_stable_before_[i] = stable;
+        inactive_final_before_[i] = fin;
       }
-      if (block_in[bi] != stable) {
+      if (block_in[bi] != stable || final_in[bi] != fin) {
         block_in[bi] = stable;
+        final_in[bi] = fin;
         changed = true;
       }
     }

@@ -1362,9 +1362,13 @@ inactive source lane. All 36 replayable ones stop reproducing when inactive lane
 - A review also found: reduction could shrink EXEC onto refilled lanes (EXEC now only loses
   lanes then); WMMA/SWMMAC read every lane like MFMA (lane-crossing, full EXEC); survivor
   classification stopped at the first undefined lane of a register.
-- Still open (not new): at a callable function's return, the inactive lanes of a return
-  VGPR are compared only while EXEC changes later, and caller-saved VGPRs are not observed,
-  although LLVM's callees keep the inactive lanes of every VGPR they touch.
+- Fixed next: a callable function's return now keeps the lanes inactive at the call site
+  of every VGPR (AMDGPUUsage: "Lanes of all VGPRs that are inactive at the call site" are
+  preserved). Before, those of a return VGPR were compared only while EXEC changed later,
+  and caller-saved VGPRs were not observed at all, so a new side that clobbered them
+  passed. At exits after which nothing writes EXEC or such a lane, each side's lanes
+  outside EXEC are compared with its own input (`vgpr_keep_inactive`). Of the 3853
+  functions in the sweep, 2292 are callable functions.
 
 Results with 1000 cases, seed 1, the change's own llvm-mc on both sides:
 

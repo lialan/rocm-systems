@@ -157,6 +157,8 @@ Json RegionContract::to_json() const {
       j.set("vgpr_undef_inactive_new", format_vgprs(vundef_inactive_new));
     if (vactive_only.any())
       j.set("vgpr_active_lanes_only", format_vgprs(vactive_only));
+    if (vkeep_inactive.any())
+      j.set("vgpr_keep_inactive", format_vgprs(vkeep_inactive));
     if (!vexit_masks.empty()) {
       Json em = Json::object();
       for (const auto &[r, mask] : vexit_masks)
@@ -187,6 +189,8 @@ Json RegionContract::to_json() const {
       ej.set("observable", format_locs(e.observable));
       ej.set("vgpr_observable", format_vgprs(e.vobservable));
       ej.set("vgpr_active_lanes_only", format_vgprs(e.vactive_only));
+      if (e.vkeep_inactive.any())
+        ej.set("vgpr_keep_inactive", format_vgprs(e.vkeep_inactive));
       ex.push(std::move(ej));
     }
     j.set("exits", std::move(ex));
@@ -317,7 +321,8 @@ std::optional<RegionContract> RegionContract::from_json(const Json &j, std::stri
         !vlocs("vgpr_undef_new", c.vundef_new) ||
         !vlocs("vgpr_undef_inactive_old", c.vundef_inactive_old) ||
         !vlocs("vgpr_undef_inactive_new", c.vundef_inactive_new) ||
-        !vlocs("vgpr_active_lanes_only", c.vactive_only))
+        !vlocs("vgpr_active_lanes_only", c.vactive_only) ||
+        !vlocs("vgpr_keep_inactive", c.vkeep_inactive))
       return std::nullopt;
     for (const auto &[name, mask] : j["vgpr_exit_masks"].members()) {
       auto v = json_u64(mask);
@@ -354,7 +359,8 @@ std::optional<RegionContract> RegionContract::from_json(const Json &j, std::stri
     const auto obs = parse_locs(ej["observable"].as_string());
     const auto vobs = parse_vgprs(ej["vgpr_observable"].as_string());
     const auto vact = parse_vgprs(ej["vgpr_active_lanes_only"].as_string());
-    if (!op || !np || !obs || !vobs || !vact) {
+    const auto vkeep = parse_vgprs(ej["vgpr_keep_inactive"].as_string());
+    if (!op || !np || !obs || !vobs || !vact || !vkeep) {
       error = "bad exits entry";
       return std::nullopt;
     }
@@ -363,6 +369,7 @@ std::optional<RegionContract> RegionContract::from_json(const Json &j, std::stri
     e.observable = *obs;
     e.vobservable = *vobs;
     e.vactive_only = *vact;
+    e.vkeep_inactive = *vkeep;
     c.exits.push_back(e);
   }
   c.memory_reads = j["memory_reads"].as_bool();

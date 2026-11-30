@@ -341,7 +341,7 @@ std::string survivor_effect(const RegionPair &base, const RegionPair &mutant, ui
   // Live at any exit, in new naming (VGPRs are not renamed).
   const auto fwd = k.exit_forward();
   LocSet live;
-  VSet vlive = k.vobservable, vactive = k.vactive_only;
+  VSet vlive = k.vobservable, vactive = k.vactive_only, vkeep = k.vkeep_inactive;
   for (unsigned l = 0; l < kNumLocs; ++l)
     if (k.observable.test(l))
       live.set(fwd[l]);
@@ -351,6 +351,7 @@ std::string survivor_effect(const RegionPair &base, const RegionPair &mutant, ui
         live.set(fwd[l]);
     vlive |= e.vobservable;
     vactive |= e.vactive_only;
+    vkeep |= e.vkeep_inactive;
   }
   // Narrow return values: only these bits are compared (straight regions, as in the test).
   std::array<uint32_t, kNumLocs> smask;
@@ -427,6 +428,13 @@ std::string survivor_effect(const RegionPair &base, const RegionPair &mutant, ui
         why = vgpr_name(r) + " lane " + std::to_string(lane);
       }
     }
+    // Lanes outside EXEC that a callable function returns to its caller.
+    const uint64_t outside = ~exec & (target->wave_size == 64 ? ~uint64_t{0} : 0xffffffffull);
+    for (unsigned r = 0; why.empty() && r < kNumVgprs; ++r)
+      if (dv.test(r) && vkeep.test(r))
+        if (const uint64_t lanes = differing_lanes(a, b, r) & outside)
+          why = vgpr_name(r) + " lane " + std::to_string(std::countr_zero(lanes)) +
+                " (outside EXEC, returned to the caller)";
     if (!why.empty()) {
       if (detail)
         *detail = why;
