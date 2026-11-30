@@ -445,6 +445,8 @@ RegionPair build_region(const KernelModel &om, const KernelModel &nm, const Cand
       for (size_t i = side->begin; i < side->end; ++i)
         mfma = mfma || m.insts()[i].mnemonic.rfind("v_mfma", 0) == 0 ||
                m.insts()[i].mnemonic.rfind("v_smfmac", 0) == 0 ||
+               m.insts()[i].mnemonic.rfind("v_wmma", 0) == 0 ||
+               m.insts()[i].mnemonic.rfind("v_swmmac", 0) == 0 ||
                is_lds_transpose(m.insts()[i].mnemonic);
     }
     if (mfma) {
@@ -779,6 +781,55 @@ RegionPair build_region(const KernelModel &om, const KernelModel &nm, const Cand
                              "is compared on the liveness at its target, and the two sides "
                              "must leave through corresponding exits",
                          "region control flow"});
+  }
+  // Lanes outside the entry EXEC: while EXEC is still the entry EXEC (on both sides, and
+  // an input equal on both: exec_nonzero), every VGPR write since the entry was
+  // predicated by it, except lane writes (v_writelane, matrix instructions, inline asm).
+  // The other live-in VGPRs keep their entry contents on those lanes: undefined in a
+  // kernel. In a function they are the caller's values: undefined to read, but the
+  // callee must keep them, so callee-saved VGPRs and VGPRs whose inactive lanes an exit
+  // compares stay defined. Shader parts are left out (their entry EXEC is not checked). A region in
+  // which no instruction on either side crosses lanes or writes EXEC reads every lane only on
+  // itself: lanes outside the entry EXEC pass through unchanged and equal on both sides,
+  // and refilling them could change nothing.
+  const bool wave64 = om.artifact().target.wave_size == 64;
+  auto lane_sensitive = [](const KernelModel &m, const Span &s) {
+    for (size_t i = s.begin; i < s.end; ++i) {
+      const InstRef &r = m.insts()[i];
+      if (crosses_lanes(r) || r.fx.writes.test(kLocExecLo) || r.fx.writes.test(kLocExecHi))
+        return true;
+    }
+    return false;
+  };
+  if (k.vgpr_count && k.exec_nonzero && (!wave64 || k.entry_equal.test(kLocExecHi)) &&
+      (lane_sensitive(om, c.o) || lane_sensitive(nm, c.n))) {
+    const bool kernel = is_kernel(om, nm);
+    VSet all_lanes_compared = k.vobservable & ~k.vactive_only;
+    for (const RegionExit &ex : k.exits)
+      all_lanes_compared |= ex.vobservable & ~ex.vactive_only;
+    auto lanes = [&](const KernelModel &m, const Span &s) {
+      const size_t a = anchor_index(s);
+      if (!m.cfg_complete() || !m.exec_is_entry_before(a) ||
+          (!kernel && m.artifact().calling_convention == "shader"))
+        return VSet{};
+      VSet v = ventry_live(m, s) & k.vrange & ~m.vwritten_wide_before(a);
+      if (!kernel)
+        v &= ~(m.callee_saved_vgprs() | all_lanes_compared);
+      return v;
+    };
+    k.vundef_inactive_old = lanes(om, c.o);
+    k.vundef_inactive_new = lanes(nm, c.n);
+    if (k.vundef_inactive_old.any() || k.vundef_inactive_new.any())
+      k.sources.push_back({"inactive lanes of old " + format_vgprs(k.vundef_inactive_old) +
+                               "; new " + format_vgprs(k.vundef_inactive_new) +
+                               " undefined: EXEC is the entry EXEC up to the region and nothing "
+                               "wrote lanes outside it (" +
+                               (kernel ? std::string("a kernel's lanes outside the dispatch EXEC")
+                                       : std::string("the caller's lanes; callee-saved VGPRs "
+                                                     "and those an exit compares on every lane "
+                                                     "excluded")) +
+                               "); old's outputs that depend on them are don't care",
+                           "KernelModel forward may-written VSet analysis (lane writes)"});
   }
   k.mode_old = initial_mode(om.artifact());
   k.mode_new = initial_mode(nm.artifact());

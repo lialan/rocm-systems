@@ -407,6 +407,8 @@ std::string survivor_effect(const RegionPair &base, const RegionPair &mutant, ui
       why = format_locs(one);
     }
     const uint64_t exec = uint64_t{a.get(kLocExecLo)} | uint64_t{a.get(kLocExecHi)} << 32;
+    const uint64_t entry_exec =
+        uint64_t{init_new.get(kLocExecLo)} | uint64_t{init_new.get(kLocExecHi)} << 32;
     for (unsigned r = 0; why.empty() && r < kNumVgprs; ++r) {
       if (!dv.test(r) || !vlive.test(r))
         continue;
@@ -416,9 +418,11 @@ std::string survivor_effect(const RegionPair &base, const RegionPair &mutant, ui
       for (unsigned lane = 0; lane < kWaveLanes && why.empty(); ++lane) {
         if (!(lanes >> lane & 1u) || !((a.vget(r, lane) ^ b.vget(r, lane)) & vmask[r]))
           continue;
-        if (k.vundef_new.test(r) && !k.vwrites_new.test(r)) {
+        const bool undef_lane =
+            k.vundef_new.test(r) || (k.vundef_inactive_new.test(r) && !(entry_exec >> lane & 1u));
+        if (undef_lane && !k.vwrites_new.test(r)) {
           undefined = true;
-          break;
+          continue;
         }
         why = vgpr_name(r) + " lane " + std::to_string(lane);
       }

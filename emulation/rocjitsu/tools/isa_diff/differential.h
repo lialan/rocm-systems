@@ -148,6 +148,9 @@ struct RegionResult {
   /// Valid pairs that compare equal only through NaN equivalence / undefined-bit masking.
   uint64_t nan_tolerated = 0;
   uint64_t undef_masked = 0;
+  /// ... of which the undef mask's refills covered lanes outside the entry EXEC
+  /// (RegionContract::vundef_inactive_old/new).
+  uint64_t undef_lane_masked = 0;
   /// Valid pairs equal only through the per-bit don't-care mask (bits that changed across
   /// old's re-runs with undefined values refilled or NaNs replaced). Per-bit masking loses
   /// the relation between bits (old `(u & 1) * 3` is 0 or 3; masking both bits accepts 1),
@@ -193,6 +196,8 @@ struct RegionResult {
   bool compensable = false;
   std::string pending_effects; ///< From the contract (handoff 6.1).
   std::string composition;     ///< From the contract (handoff 5.2).
+  /// Lane-undefined inputs from the contract ("old v2; new v0"), empty when there are none.
+  std::string undef_inactive_lanes;
   /// Set when the result came from the cache: to_json() returns it verbatim.
   Json cached;
 

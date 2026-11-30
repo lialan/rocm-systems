@@ -837,17 +837,56 @@ switch for the stricter reading.
   - **Analysis.** A forward may-written analysis finds the VGPRs and scalar locations a
     region reads that no path from the entry has written. Contract fields:
     `vgpr_undef_old`, `vgpr_undef_new`, `undef_old`, `undef_new`.
+  - **Lanes outside the entry EXEC.** Definedness above is per register: one write under
+    EXEC makes every lane defined. A lane-crossing read that fetches inactive lanes
+    (`v_permlane*` with `fi`, DPP with `fi:1`, `v_readlane`) can still read a lane nothing
+    ever wrote. Such lanes are undefined too (`vgpr_undef_inactive_old/new`), per side,
+    when all of these hold:
+    - EXEC is still the entry EXEC on every path to the region, on both sides, and an
+      input equal on both (`exec_nonzero`). Every VGPR write since the entry was then
+      predicated by it.
+    - The CFG is complete, and the register is live-in, in the tracked range, and not
+      written on lanes outside EXEC on any path from the entry. Lane writes are
+      `v_writelane`, matrix instructions (MFMA/SMFMAC/WMMA), the gfx950 permlane swaps,
+      inline asm and unknown effects.
+    - A kernel: every VGPR, the workitem IDs v0-v2 included (they exist only on the lanes
+      active at dispatch).
+    - A callable function (C or gfx convention): every VGPR except the callee-saved ones
+      and those whose inactive lanes an exit of the region compares (EXEC changes later).
+      A function's inactive lanes hold the caller's values: undefined to read, but they
+      must be kept, so a clobber of them stays a difference. The driver does not model
+      whole-wave or chain conventions, so it never passes them. Shader parts are left out.
+    - The region must contain an instruction that crosses lanes or writes EXEC on one of
+      its sides. Otherwise every instruction reads its own lane only, lanes outside the
+      entry EXEC pass through unchanged and equal on both sides, and the refills are
+      skipped.
+    The refills below then rewrite only the lanes outside the case's entry EXEC
+    (`exec_lo`, plus `exec_hi` in wave64), with the same three alternatives, a canary per
+    register and lane.
   - **Test.** In each case, old re-runs with its undefined registers refilled three
     times: all zeros, all ones, random.
     - Output bits that change are don't care for that case.
+    - **Exact copies.** An output that is a verbatim copy of one undefined input (0 under
+      the zeros refill, all ones under the ones refill, exactly one input's canary under
+      the random refill, and that input's value in the case itself) is an undefined value
+      as a whole. A permlane or readlane of an undefined lane and a move of an undefined
+      register are examples. Any value of new refines it, so it is exact and does not
+      count as masked (below). The test probes four values: an operation that is the
+      identity on them but not on every value (`v_max_f32 v0, u, u` quiets signalling
+      NaNs and may flush denormals) also counts, and two outputs copying one undefined
+      input may differ in new (like a pass-through).
     - **Limitation: per-bit masking loses the relation between bits.** Old `(u & 1) * 3`
       can only produce 0 or 3; masking the two bits that change also accepts 1. More
       re-runs do not fix this. A result that needed the mask is therefore not a plain
       pass: the case counts in `dont_care_masked` (results: `dont_care_masked_cases`),
-      `test` exits 2, and the driver reports `pass-masked`. The exact NaN rule and an
+      `test` exits 2, and the driver reports `pass-masked`. The exact NaN rule, an
       undefined input old passes through unchanged (its output is the input itself, in
-      the base run and every refill) do not count: any value there is exact. A
-      refinement check that keeps relations between bits is future work.
+      the base run and every refill) and exact copies do not count: any value there is
+      exact. A refinement check that keeps relations between bits is future work.
+    - Three refills also cannot cover every bit of a derived value: old `u + 1` keeps
+      the bits that are 0 in the base value, in 1 and in the random canary plus one. A
+      new side that derives the same value from another undefined input can then still
+      mismatch.
     - New re-runs with its own undefined registers refilled, and must still match old
       under that mask. Otherwise it is a mismatch: "new reads an undefined value".
   - **Effect.** A rewrite that materialises an undefined element as 0, or allocates an
@@ -876,7 +915,10 @@ switch for the stricter reading.
   it on mismatches.
 - **Reporting.** Results record `comparison.nan` (`llvm` or `strict`) and
   `comparison.poison_filter`. `counts.nan_tolerated` and `counts.undef_masked` count the
-  valid pairs that compare equal only through these rules. Bundles carry `nan_policy`
+  valid pairs that compare equal only through these rules; `counts.undef_lane_masked`
+  counts those of `undef_masked` whose refills covered lanes outside the entry EXEC.
+  `comparison.undef_inactive_lanes` names the lane-undefined inputs of a region, and the
+  driver marks such regions `lane-undef` in `report.md`. Bundles carry `nan_policy`
   and `poison_filter`, so replay applies the same comparison; it recomputes the undef
   mask from the recorded seed and case.
 

@@ -1620,9 +1620,11 @@ def run_job_in(job, d, tool, llvm_bin, cases, seed, strict_nan, triage):
         if g.get("reason"):
             r["reason"] = g["reason"][:300]
         counts = g.get("counts", {})
-        for key in ("nan_tolerated", "undef_masked"):
+        for key in ("nan_tolerated", "undef_masked", "undef_lane_masked"):
             if counts.get(key):
                 r[key] = counts[key]
+        if g.get("comparison", {}).get("undef_inactive_lanes"):
+            r["undef_inactive_lanes"] = g["comparison"]["undef_inactive_lanes"]
         row["regions"].append(r)
     if triage and row["status"] == "LOCAL_MISMATCH" and job.get("poison_kinds"):
         row["poison_triage"] = poison_triage(job, d, tool, cases, seed, strict_nan)
@@ -1819,7 +1821,9 @@ def report(out, meta, rows, skipped, stats):
         rows, key=lambda r: (verdict(r) == "pass", r["file"], r["run"], r["function"])
     ):
         regs = ", ".join(
-            f"{g['id']} {g['status']}({g['valid']})"
+            f"{g['id']} {g['status']}({g['valid']}"
+            + (", lane-undef" if g.get("undef_inactive_lanes") else "")
+            + ")"
             + (f" -> {g['resolved_by']} passes" if g.get("resolved_by") else "")
             for g in r.get("regions", [])
         )
@@ -1850,6 +1854,10 @@ def report(out, meta, rows, skipped, stats):
                             if g.get("expansion")
                             else ""
                         )
+                    )
+                if g.get("undef_inactive_lanes"):
+                    lines.append(
+                        f"  - {g['id']}: inactive lanes undefined: {g['undef_inactive_lanes']}"
                     )
             for u in r.get("unresolved", [])[:6]:
                 lines.append(f"  - unresolved: {u[:240]}")

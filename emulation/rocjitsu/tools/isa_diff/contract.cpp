@@ -151,6 +151,10 @@ Json RegionContract::to_json() const {
       j.set("vgpr_undef_old", format_vgprs(vundef_old));
     if (vundef_new.any())
       j.set("vgpr_undef_new", format_vgprs(vundef_new));
+    if (vundef_inactive_old.any())
+      j.set("vgpr_undef_inactive_old", format_vgprs(vundef_inactive_old));
+    if (vundef_inactive_new.any())
+      j.set("vgpr_undef_inactive_new", format_vgprs(vundef_inactive_new));
     if (vactive_only.any())
       j.set("vgpr_active_lanes_only", format_vgprs(vactive_only));
     if (!vexit_masks.empty()) {
@@ -310,7 +314,10 @@ std::optional<RegionContract> RegionContract::from_json(const Json &j, std::stri
     if (!vlocs("vgpr_entry_equal", c.ventry_equal) || !vlocs("vgpr_observable", c.vobservable) ||
         !vlocs("vgpr_writes_old", c.vwrites_old) || !vlocs("vgpr_writes_new", c.vwrites_new) ||
         !vlocs("vgpr_wide_reads", c.vwide_reads) || !vlocs("vgpr_undef_old", c.vundef_old) ||
-        !vlocs("vgpr_undef_new", c.vundef_new) || !vlocs("vgpr_active_lanes_only", c.vactive_only))
+        !vlocs("vgpr_undef_new", c.vundef_new) ||
+        !vlocs("vgpr_undef_inactive_old", c.vundef_inactive_old) ||
+        !vlocs("vgpr_undef_inactive_new", c.vundef_inactive_new) ||
+        !vlocs("vgpr_active_lanes_only", c.vactive_only))
       return std::nullopt;
     for (const auto &[name, mask] : j["vgpr_exit_masks"].members()) {
       auto v = json_u64(mask);

@@ -555,6 +555,67 @@ LocSet KernelModel::undef_before(size_t i) const {
   return i < written_before_.size() ? entry_undef_ & ~written_before_[i] : LocSet{};
 }
 
+namespace {
+
+/// Forward may-analysis over the CFG: for each instruction, the union of @p gen over the
+/// instructions on some path from the entry to it (union: monotone, converges).
+template <class Set, class Gen>
+std::vector<Set> written_before(const std::vector<BlockInfo> &blocks, size_t n, Gen gen) {
+  const size_t nb = blocks.size();
+  std::vector<Set> in(nb), out(nb);
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (uint32_t b = 0; b < nb; ++b) {
+      Set i;
+      for (uint32_t p : blocks[b].predecessors)
+        i |= out[p];
+      Set o = i;
+      for (size_t k = blocks[b].first; k < blocks[b].end; ++k)
+        o |= gen(k);
+      if (i != in[b] || o != out[b]) {
+        in[b] = i;
+        out[b] = o;
+        changed = true;
+      }
+    }
+  }
+  std::vector<Set> before(n);
+  for (uint32_t b = 0; b < nb; ++b) {
+    Set w = in[b];
+    for (size_t k = blocks[b].first; k < blocks[b].end; ++k) {
+      before[k] = w;
+      w |= gen(k);
+    }
+  }
+  return before;
+}
+
+} // namespace
+
+VSet wide_vwrites(const InstRef &r) {
+  if (r.fx.unknown_effect) {
+    VSet all;
+    all.set();
+    return all;
+  }
+  if (r.inline_asm >= 0)
+    return r.fx.vwrites; // the asm may write any lane of what it defines
+  const std::string_view m = r.mnemonic;
+  for (std::string_view p : {"v_writelane", "v_mfma", "v_smfmac", "v_wmma", "v_swmmac",
+                             "v_permlane16_swap", "v_permlane32_swap"})
+    if (m.substr(0, p.size()) == p)
+      return r.fx.vwrites;
+  return {};
+}
+
+VSet KernelModel::vwritten_wide_before(size_t i) const {
+  if (i < vwritten_wide_before_.size())
+    return vwritten_wide_before_[i];
+  VSet all;
+  all.set();
+  return all;
+}
+
 void KernelModel::compute_undefined() {
   // VGPRs defined at the entry: the argument VGPRs, and for a callable function the
   // workitem IDs (v31) and the callee-saved VGPRs (the caller's values). The rest hold
@@ -581,70 +642,18 @@ void KernelModel::compute_undefined() {
     defined |= callee_saved_vgprs(); // callee-saved stripes
   }
   entry_vundef_ = ~defined;
-  // Forward may-analysis: VGPRs written on some path from the entry.
-  const size_t nb = blocks_.size();
-  std::vector<VSet> in(nb), out(nb);
-  auto block_writes = [&](uint32_t b, VSet w) {
-    for (size_t i = blocks_[b].first; i < blocks_[b].end; ++i) {
-      if (insts_[i].fx.unknown_effect)
-        w.set();
-      w |= insts_[i].fx.vwrites;
-    }
-    return w;
-  };
-  for (bool changed = true; changed;) { // union of writes: monotone, converges
-    changed = false;
-    for (uint32_t b = 0; b < nb; ++b) {
-      VSet i;
-      for (uint32_t p : blocks_[b].predecessors)
-        i |= out[p];
-      const VSet o = block_writes(b, i);
-      if (i != in[b] || o != out[b]) {
-        in[b] = i;
-        out[b] = o;
-        changed = true;
-      }
-    }
-  }
-  vwritten_before_.assign(insts_.size(), VSet{});
-  for (uint32_t b = 0; b < nb; ++b) {
-    VSet w = in[b];
-    for (size_t i = blocks_[b].first; i < blocks_[b].end; ++i) {
-      vwritten_before_[i] = w;
-      if (insts_[i].fx.unknown_effect)
-        w.set();
-      w |= insts_[i].fx.vwrites;
-    }
-  }
-  // The same forward may-written analysis over scalar locations.
-  std::vector<LocSet> sin(nb), sout(nb);
-  auto sblock_writes = [&](uint32_t b, LocSet w) {
-    for (size_t i = blocks_[b].first; i < blocks_[b].end; ++i)
-      w |= insts_[i].fx.unknown_effect ? all_locs() : insts_[i].fx.writes;
-    return w;
-  };
-  for (bool changed = true; changed;) {
-    changed = false;
-    for (uint32_t b = 0; b < nb; ++b) {
-      LocSet i;
-      for (uint32_t p : blocks_[b].predecessors)
-        i |= sout[p];
-      const LocSet o = sblock_writes(b, i);
-      if (i != sin[b] || o != sout[b]) {
-        sin[b] = i;
-        sout[b] = o;
-        changed = true;
-      }
-    }
-  }
-  written_before_.assign(insts_.size(), LocSet{});
-  for (uint32_t b = 0; b < nb; ++b) {
-    LocSet w = sin[b];
-    for (size_t i = blocks_[b].first; i < blocks_[b].end; ++i) {
-      written_before_[i] = w;
-      w |= insts_[i].fx.unknown_effect ? all_locs() : insts_[i].fx.writes;
-    }
-  }
+  VSet vall;
+  vall.set();
+  // Forward may-analyses: VGPRs written on some path from the entry, VGPRs written on
+  // lanes outside EXEC (wide_vwrites), and scalar locations written.
+  vwritten_before_ = written_before<VSet>(blocks_, insts_.size(), [&](size_t i) {
+    return insts_[i].fx.unknown_effect ? vall : insts_[i].fx.vwrites;
+  });
+  vwritten_wide_before_ = written_before<VSet>(blocks_, insts_.size(),
+                                               [&](size_t i) { return wide_vwrites(insts_[i]); });
+  written_before_ = written_before<LocSet>(blocks_, insts_.size(), [&](size_t i) {
+    return insts_[i].fx.unknown_effect ? all_locs() : insts_[i].fx.writes;
+  });
 }
 
 void KernelModel::compute_taint() {
@@ -901,10 +910,6 @@ void KernelModel::compute_pending() {
   }
 }
 
-namespace {
-
-/// Reads or writes lanes regardless of EXEC: lane reads/writes by index, DPP, permutes,
-/// LDS swizzles. Unknown and opaque instructions count as such.
 bool crosses_lanes(const InstRef &r) {
   if (r.inline_asm >= 0)
     return r.fx.unknown_effect;
@@ -916,14 +921,16 @@ bool crosses_lanes(const InstRef &r) {
   // result, whatever EXEC holds.
   if (starts("v_readlane") || starts("v_writelane") || starts("v_permlane") ||
       starts("ds_swizzle") || starts("ds_bpermute") || starts("ds_permute") || starts("v_swap") ||
-      starts("v_movrel") || starts("v_mfma") || starts("v_smfmac") ||
-      m.find("_dpp") != std::string_view::npos || is_lds_transpose(m))
+      starts("v_movrel") || starts("v_mfma") || starts("v_smfmac") || starts("v_wmma") ||
+      starts("v_swmmac") || m.find("_dpp") != std::string_view::npos || is_lds_transpose(m))
     return true;
   const std::string_view t = r.text;
   return t.find("row_") != std::string_view::npos ||
          t.find("quad_perm") != std::string_view::npos ||
          t.find("dpp8") != std::string_view::npos || t.find("fi:") != std::string_view::npos;
 }
+
+namespace {
 
 /// Writes every bit of each destination VGPR on the active lanes: not a 16-bit result
 /// (which may keep the other half), SDWA/DPP/op_sel/true16 forms, d16 loads, mix

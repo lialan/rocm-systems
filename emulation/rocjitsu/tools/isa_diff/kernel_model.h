@@ -136,6 +136,14 @@ struct BlockInfo {
 /// stripes v40-v47, v56-v63, ..., v248-v255.
 [[nodiscard]] VSet return_observable_vgprs(unsigned return_vgprs);
 
+/// Reads or writes lanes regardless of EXEC: lane reads/writes by index, DPP, permutes,
+/// LDS swizzles, matrix instructions. Unknown and opaque instructions count as such.
+[[nodiscard]] bool crosses_lanes(const InstRef &ref);
+
+/// VGPRs @p ref may write on lanes outside EXEC: v_writelane, matrix instructions, the
+/// gfx950 permlane swaps and inline asm write what they name; an unknown effect, anything.
+[[nodiscard]] VSet wide_vwrites(const InstRef &ref);
+
 /// @brief The pending state after @p ref: a counter wait caps the counters it names and
 /// retires what it waits for; a memory operation adds its destinations to the counters
 /// RocJITsu's memory-issue metadata says it increments.
@@ -183,6 +191,11 @@ public:
   /// The same for scalar locations: SGPRs from Artifact::entry_sgprs on (except a callable
   /// function's callee-saved ones), VCC, M0 and SCC. EXEC is always defined.
   [[nodiscard]] LocSet undef_before(size_t i) const;
+  /// VGPRs some instruction on a path from the entry to instruction @p i may have written
+  /// on lanes outside EXEC (wide_vwrites). Every VGPR when that is not analysed. While
+  /// EXEC is still the entry EXEC (exec_is_entry_before), the other VGPRs hold their entry
+  /// values on the lanes outside it.
+  [[nodiscard]] VSet vwritten_wide_before(size_t i) const;
   /// VGPRs that may hold a PC-derived value immediately before instruction @p i.
   [[nodiscard]] const VSet &pc_vtainted_before(size_t i) const { return vtaint_before_[i]; }
   /// Locations that may hold a PC-derived value immediately before instruction @p i.
@@ -245,6 +258,7 @@ private:
   std::vector<VSet> vlive_after_;
   std::vector<VSet> vlive_after_strict_;
   std::vector<VSet> vwritten_before_;
+  std::vector<VSet> vwritten_wide_before_;
   VSet entry_vundef_;
   std::vector<LocSet> written_before_;
   LocSet entry_undef_;

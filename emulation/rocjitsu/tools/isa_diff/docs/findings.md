@@ -1265,8 +1265,8 @@ mismatch, 108 on gfx1310 (not modelled). The 12 are GlobalISel
 `v_permlane{16,x16}_b32_vss_fi{,_bc}_f64`: with fetch-inactive, the change reuses one
 register for the old and source operands, and the permlane reads inactive lanes, which hold
 other entry values on the two sides. LLVM leaves inactive lanes' values unspecified, so this
-is a modelling gap (inactive lanes of entry VGPRs are compared as defined inputs), not a
-miscompile.
+was a modelling gap (inactive lanes of entry VGPRs were compared as defined inputs), not a
+miscompile. Fixed: see "Lanes outside the entry EXEC" below.
 
 ## The PR 243123 mismatches were tester artifacts (2026-11-16)
 
@@ -1330,3 +1330,48 @@ LDS loads whose elements the LDS unit redistributes (`transpose` in VectorMemSta
 The 4 awq kernels now pass through `f0` (ESTABLISHED, about 40,000 valid cases each,
 pass-masked: NaN and undefined-value masking). Each `f0` takes about 18 minutes (310 M
 instructions per side), beyond the driver's default 300 s budget.
+
+## Lanes outside the entry EXEC (2026-11-29)
+
+The 12 permlane mismatches above (re-run on the rebased branch, b87bcbc7347e against
+4bfe5ade4fcd) were the tester's. GlobalISel's fold drops `v_mov v2, s2` and the permlane
+reads v0, so old fetches inactive lanes of v2 and new those of v0. Undefinedness was
+per register: v0-v2 are a kernel's workitem IDs, hence "defined", and the two sides were
+seeded with different values. A reduced counterexample has `exec_lo = 0x1` and `s4 = 0x1`
+(lane 0 selects lane 1). Every one of the 312 differing lanes in 96 counterexamples read an
+inactive source lane. All 36 replayable ones stop reproducing when inactive lanes are zeroed.
+
+- **Lane-undefined inputs.** While EXEC is still the entry EXEC on both sides, every VGPR
+  write since the entry was predicated by it, except lane writes (`v_writelane`, matrix
+  instructions, the gfx950 permlane swaps, inline asm, unknown effects; a forward
+  may-analysis). The other live-in VGPRs keep their entry contents on lanes outside the
+  entry EXEC. Those contents are undefined in a kernel. In a callable function they are the
+  caller's values, which it must keep only for callee-saved VGPRs, so those are left out
+  (`vgpr_undef_inactive_old/new`). Each case refills those lanes with the three
+  undefined-value alternatives.
+- **Exact copies.** A refill-dependent output that is a verbatim copy of one undefined
+  input is undefined as a whole, so any value of new refines it. The test is: zeros under
+  the zeros refill, all ones under the ones refill, that input's canary under the random
+  refill, and its value in the case. A permlane, readlane or move of undefined data is
+  exact and no longer pass-masked. The driver selftest's `sgpr_undef` (a move of an
+  undefined SGPR) changes from pass-masked to pass with it.
+- Unchanged: EXEC written before the region (on any path) turns the feature off; derived
+  values (`x & 1`) stay per-bit masked; in a callable function a callee-saved VGPR's
+  inactive lanes, and those of a VGPR an exit compares on every lane, stay defined, so a
+  clobber of the caller's lanes is still a difference.
+- A review also found: reduction could shrink EXEC onto refilled lanes (EXEC now only loses
+  lanes then); WMMA/SWMMAC read every lane like MFMA (lane-crossing, full EXEC); survivor
+  classification stopped at the first undefined lane of a register.
+- Still open (not new): at a callable function's return, the inactive lanes of a return
+  VGPR are compared only while EXEC changes later, and caller-saved VGPRs are not observed,
+  although LLVM's callees keep the inactive lanes of every VGPR they touch.
+
+Results with 1000 cases, seed 1, the change's own llvm-mc on both sides:
+
+| run | before | after |
+|---|---|---|
+| CHECK lines | 312 pass, 12 mismatch, status MISMATCH | 324 pass, 0 pass-masked; INCOMPLETE (108 gfx1310 functions, no GFX13 model) |
+| two llc builds, `--all-tests` (2308 tests) | 312 pass, 12 mismatch | 324 pass, 0 pass-masked; INCOMPLETE (3 `atomics-hw-remarks-*` RUN-line quoting failures) |
+
+Only the 12 `v_permlane{16,x16}_b32_vss_fi{,_bc}_f64` functions changed verdict. Evidence:
+`nod:~/isadiff-exp/lane-undef-20261129/{check,all-tests}`.

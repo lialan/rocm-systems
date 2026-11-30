@@ -586,6 +586,7 @@ struct PairOptions {
   std::vector<uint32_t> return_masks;
   bool strict_nan = false;
   uint32_t poison_filter = 0;
+  std::string calling_convention; ///< Empty: the loader's ("c").
 };
 
 std::string verdict_of(const std::string &dir, const std::string &fn, const std::string &old_s,
@@ -654,6 +655,8 @@ std::optional<CaseData> case_of(const std::string &dir, const std::string &fn,
       a[side].entry_vgprs = o.entry_vgprs;
     if (o.entry_sgprs != -2)
       a[side].entry_sgprs = o.entry_sgprs;
+    if (!o.calling_convention.empty())
+      a[side].calling_convention = o.calling_convention;
   }
   std::string error;
   auto data = analyze_artifacts(a[0], a[1], {}, error);
@@ -1963,6 +1966,295 @@ TEST(IsaDiffWholeFunction, LdsLoadsCompleteInOrder) {
   EXPECT_EQ(verdict_of(dir, "f", kernel("v_add_u32_e32 v2, v2, v0"),
                        kernel("v_add_u32_e32 v2, v0, v2"), o),
             "NO_MISMATCH_FOUND/ESTABLISHED");
+  std::filesystem::remove_all(dir);
+}
+
+// ---------------------------------------------------------------------------
+// Lanes outside the entry EXEC (README "Undefined values"): a kernel never writes them
+// while EXEC is still the dispatch EXEC, so a fetch-inactive read of them is undefined.
+
+struct LaneTarget {
+  const char *cpu;
+  unsigned wave;
+};
+constexpr LaneTarget kLaneTargets[] = {{"gfx1030", 32}, {"gfx1100", 64}};
+
+/// The ABI the driver gives a kernel: workitem IDs in v0-v2, user and system SGPRs.
+PairOptions lane_kernel_options(const LaneTarget &t) {
+  PairOptions o;
+  o.mcpu = t.cpu;
+  o.wave_size = t.wave;
+  o.entry_vgprs = 3;
+  o.entry_sgprs = 24;
+  return o;
+}
+
+/// A kernel for @p t: @p ops, then every active lane stores v0 at s[0:1] + 4 * its lane id.
+std::string lane_kernel(const LaneTarget &t, const std::vector<std::string> &ops) {
+  std::vector<std::string> body = ops;
+  body.push_back("v_mbcnt_lo_u32_b32 v7, -1, 0");
+  if (t.wave == 64)
+    body.push_back("v_mbcnt_hi_u32_b32 v7, -1, v7");
+  body.push_back("v_lshlrev_b32_e32 v7, 2, v7");
+  body.push_back(std::string(t.cpu).rfind("gfx10", 0) == 0 ? "global_store_dword v7, v0, s[0:1]"
+                                                           : "global_store_b32 v7, v0, s[0:1]");
+  body.push_back("s_waitcnt_vscnt null, 0x0");
+  return kernel_listing(body);
+}
+
+/// The permlane16 source register @p src after @p prep, fetching inactive lanes (op_sel:[1,0]).
+std::vector<std::string> fi_permlane(const std::vector<std::string> &prep, const std::string &src,
+                                     const std::string &sel = "s4, s5") {
+  std::vector<std::string> ops = prep;
+  ops.push_back("v_permlane16_b32 v0, " + src + ", " + sel + " op_sel:[1,0]");
+  return ops;
+}
+
+TEST(IsaDiffLanes, FetchInactiveReadOfUnwrittenLanesIsDontCare) {
+  const std::string dir = temp_dir("fi_unwritten");
+  for (const LaneTarget &t : kLaneTargets) {
+    SCOPED_TRACE(std::string(t.cpu) + " wave" + std::to_string(t.wave));
+    const PairOptions o = lane_kernel_options(t);
+    // GlobalISel's uniform-permlane fold: the copy of s2 into v2 is gone and the permlane
+    // reads v0. A lane whose source lane is inactive reads a lane nothing ever wrote.
+    const std::string old_s =
+        lane_kernel(t, fi_permlane({"v_mov_b32_e32 v0, s2", "v_mov_b32_e32 v2, s2"}, "v2"));
+    const std::string new_s = lane_kernel(t, fi_permlane({"v_mov_b32_e32 v0, s2"}, "v0"));
+    const Json report = report_of(dir, "f", old_s, new_s, o);
+    ASSERT_TRUE(report.is_object());
+    EXPECT_EQ(report["overall"]["test_status"].as_string(), "NO_MISMATCH_FOUND")
+        << mismatch_details(report);
+    EXPECT_EQ(report["overall"]["contract_status"].as_string(), "ESTABLISHED");
+    // A verbatim copy of an undefined lane is exact, not a per-bit approximation.
+    EXPECT_EQ(report["overall"]["dont_care_masked_cases"].as_uint(), 0u);
+    EXPECT_GT(count_of(report, "undef_lane_masked"), 0u);
+    // Every live-in VGPR of a kernel qualifies, the workitem IDs included; the sets survive
+    // case.json.
+    auto data = case_of(dir, "f", old_s, new_s, o);
+    ASSERT_TRUE(data && data->regions.size() == 1);
+    const RegionContract &k = data->regions[0].contract;
+    EXPECT_TRUE(k.vundef_inactive_old.test(2));
+    EXPECT_TRUE(k.vundef_inactive_new.test(0));
+    std::string error;
+    auto back = RegionContract::from_json(k.to_json(), error);
+    ASSERT_TRUE(back) << error;
+    EXPECT_EQ(back->vundef_inactive_old, k.vundef_inactive_old);
+    EXPECT_EQ(back->vundef_inactive_new, k.vundef_inactive_new);
+    // A region that reads every lane only on itself cannot observe those lanes: none.
+    auto plain = case_of(dir, "f", lane_kernel(t, {"v_add_nc_u32_e32 v0, v1, v2"}),
+                         lane_kernel(t, {"v_add_nc_u32_e32 v0, v2, v1"}), o);
+    ASSERT_TRUE(plain && plain->regions.size() == 1);
+    EXPECT_TRUE(plain->regions[0].contract.vundef_inactive_old.none());
+    EXPECT_TRUE(plain->regions[0].contract.vundef_inactive_new.none());
+    // Per-lane values renamed through a copy: equal on active lanes, undefined elsewhere.
+    EXPECT_EQ(verdict_of(dir, "f", lane_kernel(t, fi_permlane({"v_mov_b32_e32 v2, v1"}, "v2")),
+                         lane_kernel(t, fi_permlane({}, "v1")), o),
+              "NO_MISMATCH_FOUND/ESTABLISHED");
+  }
+  std::filesystem::remove_all(dir);
+}
+
+TEST(IsaDiffLanes, FetchInactiveWrongActiveLaneIsMismatch) {
+  const std::string dir = temp_dir("fi_wrong");
+  for (const LaneTarget &t : kLaneTargets) {
+    SCOPED_TRACE(std::string(t.cpu) + " wave" + std::to_string(t.wave));
+    const PairOptions o = lane_kernel_options(t);
+    const std::string old_s = lane_kernel(t, fi_permlane({"v_mov_b32_e32 v2, v1"}, "v2"));
+    // Another lane select reads other active lanes.
+    EXPECT_EQ(verdict_of(dir, "f", old_s, lane_kernel(t, fi_permlane({}, "v1", "s5, s4")), o),
+              "LOCAL_MISMATCH/ESTABLISHED");
+    // A source with other values on the active lanes.
+    EXPECT_EQ(verdict_of(dir, "f", old_s, lane_kernel(t, fi_permlane({}, "v0")), o),
+              "LOCAL_MISMATCH/ESTABLISHED");
+    // Without fetch-inactive, a lane whose source lane is inactive keeps v0 (defined);
+    // new fetches the undefined lane instead.
+    EXPECT_EQ(verdict_of(dir, "f", lane_kernel(t, {"v_permlane16_b32 v0, v1, s4, s5"}),
+                         lane_kernel(t, fi_permlane({}, "v1")), o),
+              "LOCAL_MISMATCH/ESTABLISHED");
+  }
+  std::filesystem::remove_all(dir);
+}
+
+TEST(IsaDiffLanes, ExecWrittenBeforeRegionKeepsLanesDefined) {
+  const std::string dir = temp_dir("fi_exec");
+  const LaneTarget t = kLaneTargets[0];
+  const PairOptions o = lane_kernel_options(t);
+  // v2 is written on every entry lane, then EXEC narrows: lanes outside the new EXEC hold
+  // s6 in v2 and the workitem ID in v0, so reading v0 instead is a real difference.
+  const std::vector<std::string> prep = {"v_mov_b32_e32 v2, s6", "s_and_saveexec_b32 s10, s3"};
+  std::vector<std::string> old_prep = prep, new_prep = prep;
+  old_prep.insert(old_prep.end(), {"v_mov_b32_e32 v0, s2", "v_mov_b32_e32 v2, s2"});
+  new_prep.push_back("v_mov_b32_e32 v0, s2");
+  const std::string old_s = lane_kernel(t, fi_permlane(old_prep, "v2"));
+  const std::string new_s = lane_kernel(t, fi_permlane(new_prep, "v0"));
+  EXPECT_EQ(verdict_of(dir, "f", old_s, new_s, o), "LOCAL_MISMATCH/ESTABLISHED");
+  auto data = case_of(dir, "f", old_s, new_s, o);
+  ASSERT_TRUE(data && data->regions.size() == 1);
+  EXPECT_TRUE(data->regions[0].contract.vundef_inactive_old.none());
+  EXPECT_TRUE(data->regions[0].contract.vundef_inactive_new.none());
+  std::filesystem::remove_all(dir);
+}
+
+TEST(IsaDiffLanes, WritelaneMakesRegisterDefined) {
+  const std::string dir = temp_dir("fi_writelane");
+  const LaneTarget t = kLaneTargets[0];
+  const PairOptions o = lane_kernel_options(t);
+  // Old reads v2, new a copy of it made under EXEC: equal on active lanes, and lanes outside
+  // the entry EXEC are undefined in both.
+  auto pair = [&](const std::string &def) {
+    return verdict_of(dir, "f", lane_kernel(t, fi_permlane({def}, "v2")),
+                      lane_kernel(t, fi_permlane({def, "v_mov_b32_e32 v3, v2"}, "v3")), o);
+  };
+  EXPECT_EQ(pair("v_mov_b32_e32 v2, s6"), "NO_MISMATCH_FOUND/ESTABLISHED");
+  // v_writelane writes lane 1 whatever EXEC is: old reads a defined value there, new does
+  // not (v3 copies active lanes only).
+  EXPECT_EQ(pair("v_writelane_b32 v2, s6, 1"), "LOCAL_MISMATCH/ESTABLISHED");
+  auto data = case_of(
+      dir, "f", lane_kernel(t, fi_permlane({"v_writelane_b32 v2, s6, 1"}, "v2")),
+      lane_kernel(t, fi_permlane({"v_writelane_b32 v2, s6, 1", "v_mov_b32_e32 v3, v2"}, "v3")), o);
+  ASSERT_TRUE(data && data->regions.size() == 1);
+  EXPECT_FALSE(data->regions[0].contract.vundef_inactive_old.test(2));
+  EXPECT_TRUE(data->regions[0].contract.vundef_inactive_new.test(3));
+  std::filesystem::remove_all(dir);
+}
+
+TEST(IsaDiffLanes, CalleeSavedInactiveLaneClobberIsMismatch) {
+  const std::string dir = temp_dir("fi_csr");
+  PairOptions o;
+  o.entry_vgprs = 1;
+  // New computes into callee-saved v40 with every lane enabled: lanes outside the entry
+  // EXEC hold the caller's values and change. Those of argument v0 are undefined (refilled
+  // lane by lane on the new side), but v40's must keep the caller's values.
+  const std::string old_s = fn_listing({"v_add_u32_e32 v40, 1, v0"});
+  const std::string new_s = fn_listing(
+      {"s_or_saveexec_b64 s[10:11], -1", "v_add_u32_e32 v40, 1, v0", "s_mov_b64 exec, s[10:11]"});
+  EXPECT_EQ(verdict_of(dir, "f", old_s, new_s, o), "LOCAL_MISMATCH/ESTABLISHED");
+  auto data = case_of(dir, "f", old_s, new_s, o);
+  ASSERT_TRUE(data && !data->regions.empty());
+  const RegionContract &k = data->regions[0].contract;
+  EXPECT_TRUE(k.vundef_inactive_new.test(0));
+  EXPECT_FALSE(k.vundef_inactive_old.test(40));
+  EXPECT_FALSE(k.vundef_inactive_new.test(40));
+  std::filesystem::remove_all(dir);
+}
+
+TEST(IsaDiffLanes, ExecWrittenOnOnePathKeepsLanesDefined) {
+  const std::string dir = temp_dir("fi_exec_path");
+  const LaneTarget t = kLaneTargets[0];
+  const PairOptions o = lane_kernel_options(t);
+  // EXEC is written on one path to the region only: it may not be the entry EXEC there.
+  auto kernel = [&](const std::vector<std::string> &ops) {
+    std::vector<std::string> body = {"s_cmp_eq_u32 s6, 0", "s_cbranch_scc1 .LBB0_1",
+                                     "s_mov_b32 exec_lo, s3", ".LBB0_1:"};
+    body.insert(body.end(), ops.begin(), ops.end());
+    return lane_kernel(t, body);
+  };
+  auto data =
+      case_of(dir, "f", kernel(fi_permlane({"v_mov_b32_e32 v0, s2", "v_mov_b32_e32 v2, s2"}, "v2")),
+              kernel(fi_permlane({"v_mov_b32_e32 v0, s2"}, "v0")), o);
+  ASSERT_TRUE(data && !data->regions.empty());
+  for (const RegionPair &r : data->regions) {
+    EXPECT_TRUE(r.contract.vundef_inactive_old.none()) << r.id;
+    EXPECT_TRUE(r.contract.vundef_inactive_new.none()) << r.id;
+  }
+  std::filesystem::remove_all(dir);
+}
+
+TEST(IsaDiffLanes, LaneWritesAreWide) {
+  const std::string dir = temp_dir("fi_wide");
+  const auto tc = toolchain();
+  const std::string path = dir + "/f.s";
+  ASSERT_TRUE(write_text_file(
+      path, target_fn("gfx950", {"v_writelane_b32 v1, s0, 1",
+                                 "v_mfma_f32_16x16x16_f16 v[4:7], v[0:1], v[2:3], 0",
+                                 "v_permlane32_swap_b32 v8, v9", "v_mov_b32_e32 v10, v0"})));
+  Artifact a;
+  llvm::Provenance p;
+  p.mcpu = "gfx950";
+  std::string error;
+  ASSERT_TRUE(llvm::assemble(tc, path, dir + "/f", "f", a, p, error)) << error;
+  a.entry_vgprs = 2;
+  auto model = KernelModel::build(a, error);
+  ASSERT_TRUE(model) << error;
+  const VSet wide = model->vwritten_wide_before(model->insts().size() - 1);
+  for (unsigned r : {1u, 4u, 5u, 6u, 7u, 8u, 9u})
+    EXPECT_TRUE(wide.test(r)) << "v" << r;
+  // A VALU write under EXEC is not a lane write.
+  EXPECT_FALSE(wide.test(10));
+  EXPECT_FALSE(wide.test(0));
+  std::filesystem::remove_all(dir);
+}
+
+TEST(IsaDiffLanes, CallableFunctionLanes) {
+  const std::string dir = temp_dir("fi_callable");
+  PairOptions o;
+  o.mcpu = "gfx1030";
+  o.wave_size = 32;
+  o.entry_vgprs = 2;
+  o.return_vgprs = 1;
+  auto fn = [](const std::vector<std::string> &ops) { return target_fn("gfx1030", ops); };
+  // An argument's lanes outside the entry EXEC hold the caller's values: undefined to read.
+  EXPECT_EQ(verdict_of(dir, "f", fn(fi_permlane({"v_mov_b32_e32 v2, v1"}, "v2")),
+                       fn(fi_permlane({}, "v1")), o),
+            "NO_MISMATCH_FOUND/ESTABLISHED");
+  // A callee-saved VGPR's are kept for the caller: old reads them, new a copy's undefined
+  // lanes.
+  EXPECT_EQ(verdict_of(dir, "f", fn(fi_permlane({}, "v40")),
+                       fn(fi_permlane({"v_mov_b32_e32 v2, v40"}, "v2")), o),
+            "LOCAL_MISMATCH/ESTABLISHED");
+  // v1 is compared on every lane at the region's exit (EXEC changes after it): new
+  // clobbering its inactive lanes stays a local mismatch.
+  PairOptions two = o;
+  two.return_vgprs = 2;
+  auto later = [&](const std::vector<std::string> &ops) {
+    std::vector<std::string> body = ops;
+    body.insert(body.end(), {"s_and_saveexec_b32 s12, s4", "v_add_nc_u32_e32 v1, 1, v1",
+                             "s_mov_b32 exec_lo, s12"});
+    return fn(body);
+  };
+  const std::string old_s = later(fi_permlane({"v_mov_b32_e32 v2, v1"}, "v2"));
+  // New writes 0 into v1's lanes outside the entry EXEC only (EXEC inverted around it).
+  const std::string new_s = later(fi_permlane(
+      {"s_not_b32 exec_lo, exec_lo", "v_mov_b32_e32 v1, 0", "s_not_b32 exec_lo, exec_lo"}, "v1"));
+  auto data = case_of(dir, "f", old_s, new_s, two);
+  ASSERT_TRUE(data && !data->regions.empty());
+  EXPECT_FALSE(data->regions[0].contract.vundef_inactive_old.test(1));
+  EXPECT_FALSE(data->regions[0].contract.vundef_inactive_new.test(1));
+  const Json report = report_of(dir, "f", old_s, new_s, two);
+  ASSERT_TRUE(report.is_object());
+  EXPECT_EQ(report["regions"].items().front()["test_status"].as_string(), "LOCAL_MISMATCH");
+  // Shader parts are left out.
+  PairOptions shader = lane_kernel_options(kLaneTargets[0]);
+  shader.calling_convention = "shader";
+  auto sh =
+      case_of(dir, "f",
+              lane_kernel(kLaneTargets[0],
+                          fi_permlane({"v_mov_b32_e32 v0, s2", "v_mov_b32_e32 v2, s2"}, "v2")),
+              lane_kernel(kLaneTargets[0], fi_permlane({"v_mov_b32_e32 v0, s2"}, "v0")), shader);
+  ASSERT_TRUE(sh && !sh->regions.empty());
+  EXPECT_TRUE(sh->regions[0].contract.vundef_inactive_old.none());
+  EXPECT_TRUE(sh->regions[0].contract.vundef_inactive_new.none());
+  std::filesystem::remove_all(dir);
+}
+
+TEST(IsaDiffLanes, DerivedUndefinedValueStaysMasked) {
+  const std::string dir = temp_dir("fi_derived");
+  const LaneTarget t = kLaneTargets[0];
+  const PairOptions o = lane_kernel_options(t);
+  // Only bit 0 of the undefined lane leaves the region: not a copy of the whole value, so
+  // per-bit masking decides and the result relies on the mask. (The two encodings of the
+  // AND keep it inside the region.)
+  const std::string old_s =
+      lane_kernel(t, {"v_mov_b32_e32 v0, s2", "v_mov_b32_e32 v2, s2",
+                      "v_permlane16_b32 v0, v2, s4, s5 op_sel:[1,0]", "v_and_b32_e32 v0, 1, v0"});
+  const std::string new_s =
+      lane_kernel(t, {"v_mov_b32_e32 v0, s2", "v_permlane16_b32 v0, v0, s4, s5 op_sel:[1,0]",
+                      "v_and_b32_e64 v0, v0, 1"});
+  const Json report = report_of(dir, "f", old_s, new_s, o);
+  ASSERT_TRUE(report.is_object());
+  EXPECT_EQ(report["overall"]["test_status"].as_string(), "NO_MISMATCH_FOUND")
+      << mismatch_details(report);
+  EXPECT_GT(report["overall"]["dont_care_masked_cases"].as_uint(), 0u);
   std::filesystem::remove_all(dir);
 }
 

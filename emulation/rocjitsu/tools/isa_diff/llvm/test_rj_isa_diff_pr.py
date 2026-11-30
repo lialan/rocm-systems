@@ -604,7 +604,7 @@ def main():
             "nsw_add": "mismatch",  # poison triage is a hint, not a verdict
             "masked_shift": "mismatch",
             "fadd_bits": "pass",
-            "sgpr_undef": "pass-masked",
+            "sgpr_undef": "pass",  # old stores the undefined SGPR itself: exact
             "undef_and3": "pass-masked",
             "real_bug": "mismatch",
             "w32_fsel": "pass",
@@ -939,8 +939,8 @@ def main():
             )
             summary = json.loads((Path(tmp) / "out_mc" / "summary.json").read_text())
             for side in ("before", "after"):
-                log = Path(tmp) / f"bin_{side}" / "mc.log"
-                if not log.exists() or set(log.read_text().split()) != {side}:
+                mc_log = Path(tmp) / f"bin_{side}" / "mc.log"
+                if not mc_log.exists() or set(mc_log.read_text().split()) != {side}:
                     failures.append(
                         f"{side} listings not assembled by the {side} llvm-mc"
                     )

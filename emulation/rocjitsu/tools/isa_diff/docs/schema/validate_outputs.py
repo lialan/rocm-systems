@@ -326,6 +326,9 @@ STORE_FUNCTIONS = {
     "nan_ba": "\tv_add_f32_e32 v0, v1, v0",  # commuted: NaN payloads may differ
     "undef_old": "\tv_mov_b32_e32 v0, v5",  # v5, v7: never written, not arguments
     "undef_new": "\tv_mov_b32_e32 v0, v7",
+    # (v5 & 1) * 3 is 0 or 3: masking both bits also accepts 1.
+    "undef_and3": "\tv_and_b32_e32 v0, 1, v5\n\tv_mul_u32_u24_e32 v0, 3, v0",
+    "undef_one": "\tv_mov_b32_e32 v0, 1",
     "nsw_wrap": "\tv_add_u32_e32 v0, v0, v1",
     "nsw_sat": "\tv_add_i32 v0, v0, v1 clamp",  # differs only where add nsw overflows
 }
@@ -590,7 +593,11 @@ def drive_cli(tool, work, v):
     )
     test("salu_strict", {1}, "--strict-nan")
     analyze_fn("undef", "undef_old", "undef_new", "--entry-vgprs", "0")
-    test("undef", {2})  # equal only through the don't-care mask: not a plain pass
+    test("undef", {0})  # old moves an undefined register: an exact copy
+    analyze_fn("undef_masked", "undef_and3", "undef_one", "--entry-vgprs", "0")
+    test(
+        "undef_masked", {2}
+    )  # equal only through the don't-care mask: not a plain pass
     analyze_fn("poison", "nsw_wrap", "nsw_sat", "--entry-vgprs", "2")
     test("poison", {1})
     analyze_fn("poison_filtered", "nsw_wrap", "nsw_sat", "--entry-vgprs", "2")
@@ -693,6 +700,7 @@ def drive_cli(tool, work, v):
         "salu",
         "salu_strict",
         "undef",
+        "undef_masked",
         "poison",
         "poison_filtered",
         "shift_injected",

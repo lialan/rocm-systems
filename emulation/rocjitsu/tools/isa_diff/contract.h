@@ -88,6 +88,12 @@ struct RegionContract {
   /// entry, not ABI-defined): LLVM undef. Old's outputs that depend on them are don't care,
   /// and new may not depend on its own beyond that (README "Undefined values").
   VSet vundef_old, vundef_new;
+  /// Live-in VGPRs whose lanes outside the case's entry EXEC are undefined on that side:
+  /// EXEC is still the entry EXEC at the region and nothing wrote those lanes since the
+  /// entry (a kernel's lanes outside the dispatch EXEC; a function's hold the caller's
+  /// values, except callee-saved VGPRs, which it must keep). Refilled lane by lane like
+  /// vundef_old/new (README "Undefined values").
+  VSet vundef_inactive_old, vundef_inactive_new;
   /// The same for scalar locations (SGPRs, VCC, M0, SCC).
   LocSet undef_old, undef_new;
   /// VGPRs observable only through a return value narrower than the register: just these

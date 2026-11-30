@@ -310,6 +310,13 @@ Equivalent compiles that LLVM's semantics allow to differ were false mismatches.
 | I1 NaN choice | the runner replaces every NaN a floating-point instruction produces with an alternative (canonical, all ones, random quiet); when old produced a NaN, its re-runs give the don't-care mask; new re-runs with its own alternatives | `NanBitsThroughIntegerOperationsAreDontCare`, `isa_diff_llvm.pr_driver` (`fadd_bits`) |
 | I2 undefined scalars | `--entry-sgprs` (kernels from the descriptor); SGPRs above it but callee-saved, VCC, M0, SCC undefined; scalar may-written analysis; `undef_old/new`; refills cover them; the driver derives the count from the IR | `UndefinedScalarsAreDontCare`, `isa_diff_llvm.pr_driver` (`sgpr_undef`) |
 
+## Lanes outside the entry EXEC (2026-11-29)
+
+| task | content | tests |
+|---|---|---|
+| lane-undefined inputs | live-in VGPRs whose lanes outside the entry EXEC no write reached (EXEC still the entry EXEC, no lane write since the entry; callable functions: not callee-saved); `vgpr_undef_inactive_old/new`; those lanes are refilled per case | `FetchInactiveReadOfUnwrittenLanesIsDontCare`, `FetchInactiveWrongActiveLaneIsMismatch`, `ExecWrittenBeforeRegionKeepsLanesDefined`, `WritelaneMakesRegisterDefined`, `CalleeSavedInactiveLaneClobberIsMismatch` |
+| exact copies | an output that copies one undefined input verbatim (zeros, ones, that input's canary, its value) is exact, not masked | `FetchInactiveReadOfUnwrittenLanesIsDontCare`, `DerivedUndefinedValueStaysMasked`, `isa_diff_llvm.pr_driver` (`sgpr_undef`) |
+
 ## Phase J: every RocJITsu target (2026-11-16, eighth goal)
 
 | task | content | tests |

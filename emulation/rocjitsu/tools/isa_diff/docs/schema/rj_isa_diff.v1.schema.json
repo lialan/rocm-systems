@@ -828,6 +828,14 @@
           "type": "string",
           "description": "Live-in VGPRs undefined on the new side: new may not depend on them beyond old's don't-care bits."
         },
+        "vgpr_undef_inactive_old": {
+          "type": "string",
+          "description": "Live-in VGPRs whose lanes outside the case's entry EXEC are undefined on the old side: EXEC is still the entry EXEC at the region and nothing wrote those lanes since the entry (callable functions: not callee-saved). Refilled lane by lane like vgpr_undef_old. Absent when empty."
+        },
+        "vgpr_undef_inactive_new": {
+          "type": "string",
+          "description": "The same for the new side: new may not depend on those lanes beyond old's don't-care bits. Absent when empty."
+        },
         "exits": {
           "type": "array",
           "description": "Regions with control flow: one entry per exit pair (pc 0: falling off the end of the region) with its own R_out.",
@@ -1523,6 +1531,10 @@
               "$ref": "#/$defs/count",
               "description": "Valid pairs equal only through undefined-bit masking."
             },
+            "undef_lane_masked": {
+              "$ref": "#/$defs/count",
+              "description": "Of undef_masked, the pairs whose undef mask came from refills that covered lanes outside the entry EXEC (vgpr_undef_inactive_old/new)."
+            },
             "dont_care_masked": {
               "$ref": "#/$defs/count",
               "description": "Valid pairs equal only through the per-bit don't-care mask (undefined values or NaN choice), which loses relations between bits."
@@ -1750,6 +1762,10 @@
             },
             "poison_filter": {
               "type": "string"
+            },
+            "undef_inactive_lanes": {
+              "type": "string",
+              "description": "VGPRs whose lanes outside the entry EXEC are undefined inputs (\"old v2; new v0\"; the contract's vgpr_undef_inactive_old/new). Absent when none."
             }
           },
           "additionalProperties": false

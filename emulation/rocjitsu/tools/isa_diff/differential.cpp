@@ -13,6 +13,7 @@
 #include <fstream>
 #include <map>
 #include <set>
+#include <unordered_map>
 #include <unordered_set>
 
 #ifndef RJ_ISA_DIFF_RJ_REVISION
@@ -186,7 +187,9 @@ struct UndefMask {
   /// control flow depends on an undefined value (branching on undef is undefined in LLVM).
   bool exit_varies = false;
   bool from_undef = false; ///< Built from refills of undefined registers.
-  bool from_nan = false;   ///< Built from alternative NaN choices.
+  /// The refills covered lanes outside the entry EXEC (RegionContract::vundef_inactive_old).
+  bool from_lane_undef = false;
+  bool from_nan = false; ///< Built from alternative NaN choices.
   std::array<uint32_t, kNumLocs> loc{};
   std::vector<uint32_t> vgpr; ///< Register-major lanes, as MachineState::vgpr.
   std::map<uint64_t, uint8_t> mem;
@@ -195,6 +198,13 @@ struct UndefMask {
   /// run and every refill): any value there is exact, not a per-bit approximation.
   LocSet passthrough;
   VSet vpassthrough;
+  /// Outputs that are a verbatim copy of one undefined input (a scalar location or a VGPR
+  /// lane; mark_exact_copies): an undefined value as a whole, so any value is exact too.
+  LocSet exact;
+  std::vector<uint64_t> vexact; ///< Per VGPR, a lane mask.
+  [[nodiscard]] bool exact_lane(unsigned r, unsigned lane) const {
+    return r < vexact.size() && (vexact[r] >> lane & 1u);
+  }
 };
 
 struct CompareConfig {
@@ -203,8 +213,10 @@ struct CompareConfig {
 };
 
 struct CompareStats {
-  bool nan = false;    ///< A difference vanished through NaN equivalence.
-  bool undef = false;  ///< A difference vanished through undefined-bit masking.
+  bool nan = false;   ///< A difference vanished through NaN equivalence.
+  bool undef = false; ///< A difference vanished through undefined-bit masking.
+  /// ... under a mask whose refills covered lanes outside the entry EXEC.
+  bool lane_undef = false;
   bool masked = false; ///< A difference vanished under the per-bit don't-care mask.
 };
 
@@ -213,6 +225,7 @@ struct CompareStats {
 /// approximation.
 void note_mask(const UndefMask &m, CompareStats &st, bool exact = false) {
   st.undef = st.undef || m.from_undef;
+  st.lane_undef = st.lane_undef || m.from_lane_undef;
   st.nan = st.nan || m.from_nan;
   st.masked = st.masked || !exact;
 }
@@ -427,7 +440,7 @@ std::string compare_pair(const RegionPair &region, const MachineState &init_old,
     // Then the per-bit don't-care mask (heuristic, unless old passes the undefined input
     // through; marks the result).
     if (undef && !(d & ~undef->loc[l])) {
-      note_mask(*undef, st, undef->passthrough.test(l));
+      note_mask(*undef, st, undef->passthrough.test(l) || undef->exact.test(l));
       continue;
     }
     diff.set(l);
@@ -489,7 +502,7 @@ std::string compare_pair(const RegionPair &region, const MachineState &init_old,
       // Then the per-bit don't-care mask (heuristic; marks the result).
       if (undef && r * kWaveLanes + lane < undef->vgpr.size() &&
           !(d & ~undef->vgpr[size_t{r} * kWaveLanes + lane])) {
-        note_mask(*undef, st, undef->vpassthrough.test(r));
+        note_mask(*undef, st, undef->vpassthrough.test(r) || undef->exact_lane(r, lane));
         continue;
       }
       if (!lanes)
@@ -578,23 +591,120 @@ std::string compare_pair(const RegionPair &region, const MachineState &init_old,
 /// random one also exposes bits of derived values (x + 1, x & m, ...).
 constexpr unsigned kUndefAlternatives = 3;
 
-/// Refill @p regs (the wave's lanes) and @p locs with values of alternative @p alt
-/// (1-based). Lanes and SGPRs the target does not have stay as they are (zero).
-void refill_undef(MachineState &s, const VSet &regs, const LocSet &locs, uint64_t seed,
-                  uint64_t case_index, unsigned alt, bool new_side, const Target &target) {
+/// The value alternative @p alt (1-based) gives the undefined input @p key (a scalar
+/// location, or kNumLocs + r * kWaveLanes + lane for a VGPR lane).
+uint32_t undef_fill(uint64_t seed, uint64_t case_index, unsigned alt, unsigned key, bool new_side) {
+  return alt == 1   ? 0u
+         : alt == 2 ? 0xffffffffu
+                    : canary_value(seed ^ (0x756e646566ull * alt), case_index, key, new_side);
+}
+
+/// The wave's lanes outside the EXEC of @p s, a case's initial state.
+uint64_t inactive_lanes(const MachineState &s, const Target &target) {
+  if (target.wave_size == 64)
+    return ~(uint64_t{s.get(kLocExecLo)} | uint64_t{s.get(kLocExecHi)} << 32);
+  return ~uint64_t{s.get(kLocExecLo)} & 0xffffffffull;
+}
+
+/// One side's undefined inputs in one case: whole VGPRs and scalar locations, and the
+/// lanes outside the entry EXEC of the lane-undefined VGPRs.
+struct UndefInputs {
+  VSet regs;
+  LocSet locs;
+  VSet lane_regs;
+  uint64_t lanes = 0;
+  [[nodiscard]] bool any() const { return regs.any() || locs.any() || lane_refill(); }
+  [[nodiscard]] bool lane_refill() const { return lane_regs.any() && lanes != 0; }
+  /// Lanes of VGPR @p r that are refilled, for a wave of @p wave_lanes.
+  [[nodiscard]] uint64_t refilled(unsigned r, uint64_t wave_lanes) const {
+    return regs.test(r) ? wave_lanes : lane_regs.test(r) ? lanes & wave_lanes : 0;
+  }
+};
+
+UndefInputs old_undef_inputs(const RegionContract &k, const MachineState &init) {
+  const Target t = k.gpu().value_or(Target{});
+  return {k.vundef_old, k.undef_old, k.vundef_inactive_old,
+          k.vundef_inactive_old.any() ? inactive_lanes(init, t) : 0};
+}
+
+UndefInputs new_undef_inputs(const RegionContract &k, const MachineState &init) {
+  const Target t = k.gpu().value_or(Target{});
+  return {k.vundef_new, k.undef_new, k.vundef_inactive_new,
+          k.vundef_inactive_new.any() ? inactive_lanes(init, t) : 0};
+}
+
+uint64_t wave_lanes(const Target &target) {
+  return target.wave_size == 64 ? ~uint64_t{0} : 0xffffffffull;
+}
+
+/// Refill @p u with values of alternative @p alt (1-based). Lanes and SGPRs the target
+/// does not have stay as they are (zero).
+void refill_undef(MachineState &s, const UndefInputs &u, uint64_t seed, uint64_t case_index,
+                  unsigned alt, bool new_side, const Target &target) {
   for (unsigned l = 0; l < kNumLocs; ++l)
-    if (locs.test(l) && (l < target.sgprs() || l >= kNumSgprs))
-      s.set(l, alt == 1   ? 0u
-               : alt == 2 ? 0xffffffffu
-                          : canary_value(seed ^ (0x756e646566ull * alt), case_index, l, new_side));
+    if (u.locs.test(l) && (l < target.sgprs() || l >= kNumSgprs))
+      s.set(l, undef_fill(seed, case_index, alt, l, new_side));
+  const uint64_t wave = wave_lanes(target);
   for (unsigned r = 0; r < s.vgpr_count; ++r)
-    if (regs.test(r))
+    if (const uint64_t lanes = u.refilled(r, wave))
       for (unsigned lane = 0; lane < target.wave_size; ++lane)
-        s.vset(r, lane,
-               alt == 1   ? 0u
-               : alt == 2 ? 0xffffffffu
-                          : canary_value(seed ^ (0x756e646566ull * alt), case_index,
-                                         kNumLocs + r * kWaveLanes + lane, new_side));
+        if (lanes >> lane & 1u)
+          s.vset(r, lane,
+                 undef_fill(seed, case_index, alt, kNumLocs + r * kWaveLanes + lane, new_side));
+}
+
+/// Old's outputs that vary under the refills and are a verbatim copy of one undefined
+/// input: 0 under the zeros refill, all ones under the ones refill, one input's canary
+/// under the random refill, and that input's value in the case itself. Old's value there
+/// is an undefined value as a whole (a permlane, DPP or readlane of an undefined lane, a
+/// move of an undefined register), so any value of new refines it: exact, not a per-bit
+/// approximation. @p alts are old's runs under the refills, in order.
+void mark_exact_copies(UndefMask &m, const UndefInputs &u, const MachineState &init,
+                       const MachineState &final, const std::vector<MachineState> &alts,
+                       uint64_t seed, uint64_t case_index, const Target &target) {
+  static_assert(kUndefAlternatives == 3);
+  constexpr unsigned kAmbiguous = ~0u;
+  // The random refill's canaries -> the input each was written to.
+  std::unordered_map<uint32_t, unsigned> source;
+  auto add = [&](unsigned key) {
+    auto [it, fresh] =
+        source.try_emplace(undef_fill(seed, case_index, kUndefAlternatives, key, false), key);
+    if (!fresh)
+      it->second = kAmbiguous;
+  };
+  for (unsigned l = 0; l < kNumLocs; ++l)
+    if (u.locs.test(l) && (l < target.sgprs() || l >= kNumSgprs))
+      add(l);
+  const uint64_t wave = wave_lanes(target);
+  for (unsigned r = 0; r < init.vgpr_count; ++r)
+    if (const uint64_t lanes = u.refilled(r, wave))
+      for (unsigned lane = 0; lane < target.wave_size; ++lane)
+        if (lanes >> lane & 1u)
+          add(kNumLocs + r * kWaveLanes + lane);
+  auto input = [&](unsigned key) {
+    return key < kNumLocs ? init.get(key)
+                          : init.vget((key - kNumLocs) / kWaveLanes, (key - kNumLocs) % kWaveLanes);
+  };
+  auto copy = [&](uint32_t zeros, uint32_t ones, uint32_t canary, uint32_t value) {
+    if (zeros != 0u || ones != 0xffffffffu)
+      return false;
+    const auto it = source.find(canary);
+    return it != source.end() && it->second != kAmbiguous && input(it->second) == value;
+  };
+  for (unsigned l = 0; l < kNumLocs; ++l)
+    if (m.loc[l] && copy(alts[0].get(l), alts[1].get(l), alts[2].get(l), final.get(l)))
+      m.exact.set(l);
+  const unsigned nv =
+      std::min({final.vgpr_count, alts[0].vgpr_count, alts[1].vgpr_count, alts[2].vgpr_count});
+  m.vexact.assign(nv, 0);
+  for (unsigned r = 0; r < nv; ++r)
+    for (unsigned lane = 0; lane < target.wave_size; ++lane) {
+      const size_t i = size_t{r} * kWaveLanes + lane;
+      if (i < m.vgpr.size() && m.vgpr[i] &&
+          copy(alts[0].vget(r, lane), alts[1].vget(r, lane), alts[2].vget(r, lane),
+               final.vget(r, lane)))
+        m.vexact[r] |= uint64_t{1} << lane;
+    }
 }
 
 void merge_undef(UndefMask &m, const MachineState &a, const MachineState &b) {
@@ -641,9 +751,11 @@ UndefMask compute_undef_mask(const RegionPair &region, RegionRunner &old_runner,
                              uint64_t seed, uint64_t case_index, bool nan) {
   UndefMask m;
   const RegionContract &k = region.contract;
-  const bool undef = k.vundef_old.any() || k.undef_old.any();
+  const UndefInputs u = old_undef_inputs(k, init_old);
+  const bool undef = u.any();
   if (!undef && !nan)
     return m;
+  const Target target = k.gpu().value_or(Target{});
   // Pass-through candidates: undefined inputs whose output equals the input.
   auto unchanged = [](const MachineState &in, const MachineState &out, LocSet &locs, VSet &regs) {
     for (unsigned l = 0; l < kNumLocs; ++l)
@@ -661,25 +773,29 @@ UndefMask compute_undef_mask(const RegionPair &region, RegionRunner &old_runner,
   m.passthrough = k.undef_old;
   m.vpassthrough = k.vundef_old;
   unchanged(init_old, final_old, m.passthrough, m.vpassthrough);
+  std::vector<MachineState> alts;
   for (unsigned alt = 1; alt <= kUndefAlternatives; ++alt) {
     MachineState s = init_old;
-    refill_undef(s, k.vundef_old, k.undef_old, seed, case_index, alt, false,
-                 k.gpu().value_or(Target{}));
+    refill_undef(s, u, seed, case_index, alt, false, target);
     old_runner.set_nan_choice(nan ? alt : 0, nan_seed_for(seed, case_index, alt));
     old_runner.load(s);
     const bool ok = old_runner.run(region.old_side.insts.size()).status == RunStatus::Ok;
     if (ok) {
-      const MachineState alt = old_runner.capture();
+      MachineState alt = old_runner.capture();
       m.exit_varies = m.exit_varies || alt.exit_pc != final_old.exit_pc;
       merge_undef(m, final_old, alt);
       unchanged(s, alt, m.passthrough, m.vpassthrough);
+      alts.push_back(std::move(alt));
     } else {
       m.passthrough.reset();
       m.vpassthrough.reset();
     }
   }
   old_runner.set_nan_choice(0, 0);
+  if (undef && alts.size() == kUndefAlternatives)
+    mark_exact_copies(m, u, init_old, final_old, alts, seed, case_index, target);
   m.from_undef = undef;
+  m.from_lane_undef = u.lane_refill();
   m.from_nan = nan;
   return m;
 }
@@ -696,13 +812,13 @@ std::string check_new_undef(const RegionPair &region, RegionRunner &new_runner,
                             uint64_t case_index, bool nan, Mismatch &m, MachineState &alt_init,
                             MachineState &alt_final, CompareStats *stats = nullptr) {
   const RegionContract &k = region.contract;
-  if (k.vundef_new.none() && k.undef_new.none() && !nan)
+  const UndefInputs u = new_undef_inputs(k, init_new);
+  if (!u.any() && !nan)
     return {};
   std::string kind;
   for (unsigned alt = 1; alt <= kUndefAlternatives && kind.empty(); ++alt) {
     MachineState s = init_new;
-    refill_undef(s, k.vundef_new, k.undef_new, seed, case_index, alt, true,
-                 k.gpu().value_or(Target{}));
+    refill_undef(s, u, seed, case_index, alt, true, k.gpu().value_or(Target{}));
     const uint64_t nan_seed = nan ? nan_seed_for(seed, case_index, alt) : 0;
     new_runner.set_nan_choice(nan ? alt : 0, nan_seed);
     new_runner.load(s);
@@ -713,11 +829,14 @@ std::string check_new_undef(const RegionPair &region, RegionRunner &new_runner,
     if (!kind.empty()) {
       m.new_nan_choice = nan ? alt : 0;
       m.new_nan_seed = nan_seed;
-      m.detail = std::string("new depends on ") +
-                 (nan ? "a NaN's unspecified bits or an undefined value"
-                      : "an undefined value (" + format_vgprs(k.vundef_new) +
-                            (k.undef_new.any() ? " " + format_locs(k.undef_new) : "") + ")") +
-                 ": " + m.detail;
+      m.detail =
+          std::string("new depends on ") +
+          (nan ? "a NaN's unspecified bits or an undefined value"
+               : "an undefined value (" + format_vgprs(k.vundef_new) +
+                     (k.undef_new.any() ? " " + format_locs(k.undef_new) : "") +
+                     (u.lane_refill() ? " inactive lanes of " + format_vgprs(u.lane_regs) : "") +
+                     ")") +
+          ": " + m.detail;
       alt_init = std::move(s);
       alt_final = std::move(f);
     }
@@ -892,7 +1011,9 @@ Json reduce_mismatch(const RegionPair &region, RegionRunner &old_runner, RegionR
       }
     }
   }
-  // 2. Shrink each shared entry value: 0, 1, halvings, then clearing single bits.
+  // 2. Shrink each shared entry value: 0, 1, halvings, then clearing single bits. With
+  // lane-undefined inputs EXEC only loses lanes (its inactive lanes hold refills).
+  const bool lane_undef = k.vundef_inactive_old.any() || k.vundef_inactive_new.any();
   bool progress = true;
   for (int pass = 0; progress && pass < 8 && runs < budget; ++pass) {
     progress = false;
@@ -910,6 +1031,8 @@ Json reduce_mismatch(const RegionPair &region, RegionRunner &old_runner, RegionR
           cands.push_back(v & ~(1u << bit));
       for (uint32_t c : cands) {
         if (c == v || !simpler(c, v))
+          continue;
+        if (lane_undef && (l == kLocExecLo || l == kLocExecHi) && (c & ~v))
           continue;
         MachineState a = cur_o, b = cur_n;
         a.set(l, c);
@@ -1252,6 +1375,8 @@ Json RegionResult::to_json() const {
   Json cmp = Json::object();
   cmp.set("nan", strict_nan ? "strict" : "llvm");
   cmp.set("poison_filter", format_poison_kinds(poison_filter));
+  if (!undef_inactive_lanes.empty())
+    cmp.set("undef_inactive_lanes", undef_inactive_lanes);
   j.set("comparison", std::move(cmp));
   Json counts = Json::object();
   counts.set("attempted", attempted);
@@ -1264,6 +1389,7 @@ Json RegionResult::to_json() const {
   counts.set("step_limit_reruns", step_limit_reruns);
   counts.set("nan_tolerated", nan_tolerated);
   counts.set("undef_masked", undef_masked);
+  counts.set("undef_lane_masked", undef_lane_masked);
   counts.set("dont_care_masked", dont_care_masked);
   Json rej = Json::object();
   for (const auto &[k, v] : rejections)
@@ -1457,6 +1583,9 @@ RegionResult test_region(const RegionPair &region, const TestOptions &options,
   r.prepared_key = region.prepared_key;
   r.pending_effects = region.contract.pending_effects;
   r.composition = region.contract.composition;
+  if (region.contract.vundef_inactive_old.any() || region.contract.vundef_inactive_new.any())
+    r.undef_inactive_lanes = "old " + format_vgprs(region.contract.vundef_inactive_old) + "; new " +
+                             format_vgprs(region.contract.vundef_inactive_new);
   r.policy = policy.name();
   r.seed = options.seed;
   r.old_len = region.old_side.insts.size();
@@ -1716,6 +1845,7 @@ RegionResult test_region(const RegionPair &region, const TestOptions &options,
       if (kind.empty()) {
         r.nan_tolerated += cst.nan;
         r.undef_masked += cst.undef;
+        r.undef_lane_masked += cst.lane_undef;
         r.dont_care_masked += cst.masked;
       }
       fb.compare_ns = ns_since(t4);
