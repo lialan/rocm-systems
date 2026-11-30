@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 /// @file rj_isa_diff_main.cpp
-/// @brief CLI: rj_isa_diff analyze | test | replay. See tools/isa_diff/README.md.
+/// @brief CLI: rj_isa_diff analyze | test | replay. See tools/isa_diff/docs/reference.md.
 
 #include "case_io.h"
 #include "llvm_frontend.h"

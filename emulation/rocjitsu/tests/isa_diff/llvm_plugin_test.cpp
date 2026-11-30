@@ -1970,7 +1970,7 @@ TEST(IsaDiffWholeFunction, LdsLoadsCompleteInOrder) {
 }
 
 // ---------------------------------------------------------------------------
-// Lanes outside the entry EXEC (README "Undefined values"): a kernel never writes them
+// Lanes outside the entry EXEC (docs/reference.md "Undefined values"): a kernel never writes them
 // while EXEC is still the dispatch EXEC, so a fetch-inactive read of them is undefined.
 
 struct LaneTarget {

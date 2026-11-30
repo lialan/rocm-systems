@@ -89,7 +89,7 @@ task. This document records the design and the seams in the P0 code that it reli
 ### VALU and inactive lanes (implemented after P0)
 
 Plain VALU is now executed: per-lane VGPR state, inactive lanes compared, per-side MODE,
-lane-parallel inputs (see README "VALU support"). What remains for P2:
+lane-parallel inputs (see reference.md "VALU support"). What remains for P2:
 
 - byte-granular VGPR liveness, so a 16-bit store does not make the upper half
   observable;
@@ -108,7 +108,7 @@ lane-parallel inputs (see README "VALU support"). What remains for P2:
 
 ### Memory, synchronisation and pending effects
 
-Global and scalar memory is now executed (README "Memory"):
+Global and scalar memory is now executed (reference.md "Memory"):
 - one seeded image per case, shared by both sides;
 - stored bytes compared as observable;
 - pointer-shaped words for loaded memory bases;

@@ -664,7 +664,7 @@ Json test_case(const CaseData &data, const TestOptions &options, const std::stri
     j.set("provenance", data.provenance);
   Json overall = Json::object();
   overall.set("test_status", test_status_name(agg.test_status));
-  // Passes that needed the per-bit don't-care mask are not plain passes (README "NaNs,
+  // Passes that needed the per-bit don't-care mask are not plain passes (docs/reference.md "NaNs,
   // undefined values and poison").
   uint64_t masked = 0;
   for (const auto &r : results)

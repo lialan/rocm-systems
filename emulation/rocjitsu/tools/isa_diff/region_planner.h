@@ -55,7 +55,7 @@ struct PlanOptions {
   bool diagnostic_entry_prefix = false;
   /// Also build the whole-function region "f0": both functions from their entry to their
   /// final return (or s_endpgm), with no cut, so no composition or exit mapping. `test`
-  /// runs it when the regions alone leave the verdict open (README "Whole functions").
+  /// runs it when the regions alone leave the verdict open (docs/reference.md "Whole functions").
   bool whole_function = true;
   size_t max_function_insts = 4096; ///< Per side, for f0 (max_region_insts for the others).
 };

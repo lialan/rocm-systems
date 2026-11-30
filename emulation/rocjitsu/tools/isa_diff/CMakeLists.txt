@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 # rj_isa_diff: incremental ISA-to-ISA differential testing of changed SALU regions.
-# See README.md, docs/plan.md and docs/implementation_map.md.
+# See README.md, docs/reference.md, docs/plan.md and docs/implementation_map.md.
 
 add_library(
     rj_isa_diff_core
