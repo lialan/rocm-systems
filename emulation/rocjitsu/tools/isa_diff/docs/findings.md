@@ -1369,6 +1369,13 @@ inactive source lane. All 36 replayable ones stop reproducing when inactive lane
   passed. At exits after which nothing writes EXEC or such a lane, each side's lanes
   outside EXEC are compared with its own input (`vgpr_keep_inactive`). Of the 3853
   functions in the sweep, 2292 are callable functions.
+- Then: a forward analysis of EXEC relative to the entry EXEC (equal, subset, unknown;
+  saved copies, narrowing and restores followed) extends the return check to exits followed
+  by an if/else, and the lane-undefined inputs and `exec_nonzero` to regions after one or
+  after a restored whole-wave section. VGPR writes while EXEC may exceed the entry EXEC
+  count as writes of lanes outside it. Still unchecked at their own exits: regions followed
+  by a whole-wave section (save, use, restore), which a later exit or the whole function
+  covers.
 
 Results with 1000 cases, seed 1, the change's own llvm-mc on both sides:
 

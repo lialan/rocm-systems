@@ -429,7 +429,8 @@ std::string survivor_effect(const RegionPair &base, const RegionPair &mutant, ui
       }
     }
     // Lanes outside EXEC that a callable function returns to its caller.
-    const uint64_t outside = ~exec & (target->wave_size == 64 ? ~uint64_t{0} : 0xffffffffull);
+    const uint64_t outside = ~(k.exec_nonzero ? entry_exec : exec) &
+                             (target->wave_size == 64 ? ~uint64_t{0} : 0xffffffffull);
     for (unsigned r = 0; why.empty() && r < kNumVgprs; ++r)
       if (dv.test(r) && vkeep.test(r))
         if (const uint64_t lanes = differing_lanes(a, b, r) & outside)

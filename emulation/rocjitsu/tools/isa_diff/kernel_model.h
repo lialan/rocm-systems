@@ -192,9 +192,9 @@ public:
   /// function's callee-saved ones), VCC, M0 and SCC. EXEC is always defined.
   [[nodiscard]] LocSet undef_before(size_t i) const;
   /// VGPRs some instruction on a path from the entry to instruction @p i may have written
-  /// on lanes outside EXEC (wide_vwrites). Every VGPR when that is not analysed. While
-  /// EXEC is still the entry EXEC (exec_is_entry_before), the other VGPRs hold their entry
-  /// values on the lanes outside it.
+  /// on lanes outside the entry EXEC (entry_lane_writes). Every VGPR when that is not
+  /// analysed. Where EXEC is the entry EXEC (exec_is_entry_before), the other VGPRs hold
+  /// their entry values on the lanes outside it.
   [[nodiscard]] VSet vwritten_wide_before(size_t i) const;
   /// VGPRs that may hold a PC-derived value immediately before instruction @p i.
   [[nodiscard]] const VSet &pc_vtainted_before(size_t i) const { return vtaint_before_[i]; }
@@ -218,12 +218,40 @@ public:
   [[nodiscard]] bool inactive_final_after(size_t i) const { return inactive_final_after_[i]; }
   /// The same from right before instruction @p i.
   [[nodiscard]] bool inactive_final_before(size_t i) const { return inactive_final_before_[i]; }
-  /// EXEC right before instruction @p i is the entry EXEC on every path (written by no
-  /// instruction on any path from the entry; false when that is not analysed).
-  [[nodiscard]] bool exec_is_entry_before(size_t i) const {
-    return i < written_before_.size() && !written_before_[i].test(kLocExecLo) &&
-           !written_before_[i].test(kLocExecHi);
+  /// How EXEC relates to the entry EXEC (the dispatch or call EXEC) at a program point, on
+  /// every path: equal to it, a subset of it, or unknown. A forward analysis follows the
+  /// values copied from EXEC (s_*_saveexec, s_mov sN, exec), narrowing (s_and_saveexec,
+  /// v_cmpx, s_and/s_andn2 exec) and restores (s_mov/s_or exec, sN); a constant other than
+  /// 0, s_or_saveexec -1 or any other write makes it unknown.
+  enum class ExecClass : uint8_t { Unknown, Subset, Equal };
+  [[nodiscard]] ExecClass exec_class_before(size_t i) const {
+    return i < exec_class_before_.size() ? exec_class_before_[i] : ExecClass::Unknown;
   }
+  [[nodiscard]] ExecClass exec_class_after(size_t i) const {
+    return i < exec_class_after_.size() ? exec_class_after_[i] : ExecClass::Unknown;
+  }
+  /// EXEC right before instruction @p i is the entry EXEC on every path (false when that is
+  /// not analysed).
+  [[nodiscard]] bool exec_is_entry_before(size_t i) const {
+    return i < written_before_.size() && exec_class_before(i) == ExecClass::Equal;
+  }
+  /// The same right after instruction @p i.
+  [[nodiscard]] bool exec_is_entry_after(size_t i) const {
+    return i < written_before_.size() && exec_class_after(i) == ExecClass::Equal;
+  }
+  /// From right after instruction @p i to every exit, nothing writes a VGPR lane outside the
+  /// entry EXEC: no lane write (wide_vwrites), no VGPR write while EXEC may exceed the entry
+  /// EXEC, no unknown effect or successor. EXEC itself may change.
+  [[nodiscard]] bool entry_lanes_final_after(size_t i) const {
+    return i < entry_final_after_.size() && entry_final_after_[i];
+  }
+  /// The same from right before instruction @p i.
+  [[nodiscard]] bool entry_lanes_final_before(size_t i) const {
+    return i < entry_final_before_.size() && entry_final_before_[i];
+  }
+  /// VGPRs instruction @p i may write on lanes outside the entry EXEC: its lane writes, or
+  /// everything it writes while EXEC may exceed the entry EXEC.
+  [[nodiscard]] VSet entry_lane_writes(size_t i) const;
 
   /// True when no block has an unknown successor (liveness is then exact w.r.t. the CFG).
   [[nodiscard]] bool cfg_complete() const { return cfg_complete_; }
@@ -251,6 +279,7 @@ private:
   void compute_pending();
   void compute_reachability();
   void compute_exec_stability();
+  void compute_exec_classes();
 
   Artifact artifact_;
   std::unique_ptr<CodeObject> code_object_;
@@ -273,6 +302,8 @@ private:
   std::vector<PendingState> pending_before_;
   std::vector<bool> exec_stable_after_, exec_stable_before_;
   std::vector<bool> inactive_final_after_, inactive_final_before_;
+  std::vector<ExecClass> exec_class_before_, exec_class_after_;
+  std::vector<bool> entry_final_after_, entry_final_before_;
   /// VGPRs instruction i overwrites on every lane anyone reads again: a full-width write
   /// under an EXEC that never changes afterwards (callable functions: not callee-saved).
   std::vector<VSet> vkill_;

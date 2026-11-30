@@ -2273,8 +2273,8 @@ TEST(IsaDiffLanes, ReturnKeepsTheCallersInactiveLanes) {
   EXPECT_EQ(verdict_of(dir, "f", fn(with(clobber_v1, {"v_add_nc_u32_e32 v0, v0, v1"})),
                        fn(with(clobber_v1, {"v_add_nc_u32_e32 v0, v1, v0"})), o),
             "NO_MISMATCH_FOUND/ESTABLISHED");
-  // EXEC is written after the region: lanes outside it there may still change, so this exit
-  // does not keep them (a later exit does).
+  // An if after the region narrows EXEC and restores it from the saved copy: lanes
+  // outside the entry EXEC stay as they are, so this exit keeps them too.
   auto later = [&](const std::vector<std::string> &ops) {
     return fn(with(ops, {"s_and_saveexec_b32 s12, s4", "v_add_nc_u32_e32 v0, 2, v0",
                          "s_mov_b32 exec_lo, s12"}));
@@ -2282,13 +2282,88 @@ TEST(IsaDiffLanes, ReturnKeepsTheCallersInactiveLanes) {
   auto mid = case_of(dir, "f", later({"v_add_nc_u32_e32 v0, v0, v1"}),
                      later({"v_add_nc_u32_e32 v0, v1, v0"}), o);
   ASSERT_TRUE(mid && !mid->regions.empty());
-  EXPECT_TRUE(mid->regions[0].contract.vkeep_inactive.none());
+  EXPECT_TRUE(mid->regions[0].contract.vkeep_inactive.test(1));
+  EXPECT_EQ(verdict_of(dir, "f", later({"v_add_nc_u32_e32 v0, v0, v1"}),
+                       later(with(clobber_v1, {"v_add_nc_u32_e32 v0, v0, v1"})), o),
+            "LOCAL_MISMATCH/ESTABLISHED");
+  // A whole-wave section after the region writes lanes outside the entry EXEC (and may
+  // restore them): this exit does not keep them.
+  auto wwm = [&](const std::vector<std::string> &ops) {
+    return fn(
+        with(ops, {"s_or_saveexec_b32 s10, -1", "v_mov_b32_e32 v3, 0", "s_mov_b32 exec_lo, s10"}));
+  };
+  auto ww = case_of(dir, "f", wwm({"v_add_nc_u32_e32 v0, v0, v1"}),
+                    wwm({"v_add_nc_u32_e32 v0, v1, v0"}), o);
+  ASSERT_TRUE(ww && !ww->regions.empty());
+  EXPECT_TRUE(ww->regions[0].contract.vkeep_inactive.none());
   // A kernel has no caller.
   const LaneTarget t = kLaneTargets[0];
   auto kern = case_of(dir, "f", lane_kernel(t, {"v_add_nc_u32_e32 v0, v0, v1"}),
                       lane_kernel(t, {"v_add_nc_u32_e32 v0, v1, v0"}), lane_kernel_options(t));
   ASSERT_TRUE(kern && !kern->regions.empty());
   EXPECT_TRUE(kern->regions[0].contract.vkeep_inactive.none());
+  std::filesystem::remove_all(dir);
+}
+
+TEST(IsaDiffLanes, ExecClassesFollowSavesAndRestores) {
+  const std::string dir = temp_dir("fi_exec_class");
+  const auto tc = toolchain();
+  const std::string path = dir + "/f.s";
+  ASSERT_TRUE(write_text_file(
+      path, target_fn("gfx1030", {"s_and_saveexec_b32 s12, s4", "s_mov_b32 exec_lo, s12",
+                                  "v_cmpx_ne_u32_e32 0, v0", "s_or_b32 exec_lo, exec_lo, s12",
+                                  "s_or_saveexec_b32 s10, -1", "v_mov_b32_e32 v2, 0",
+                                  "s_mov_b32 exec_lo, s10", "s_mov_b32 exec_lo, s5"})));
+  Artifact a;
+  llvm::Provenance p;
+  p.mcpu = "gfx1030";
+  p.wave_size = 32;
+  std::string error;
+  ASSERT_TRUE(llvm::assemble(tc, path, dir + "/f", "f", a, p, error)) << error;
+  if (auto w = with_wave_size(a.target, 32))
+    a.target = *w;
+  a.entry_vgprs = 2;
+  auto model = KernelModel::build(a, error);
+  ASSERT_TRUE(model) << error;
+  using C = KernelModel::ExecClass;
+  const std::vector<C> want = {C::Subset,  C::Equal,   C::Subset, C::Equal,
+                               C::Unknown, C::Unknown, C::Equal,  C::Unknown};
+  for (size_t i = 0; i < want.size(); ++i)
+    EXPECT_EQ(model->exec_class_after(i), want[i]) << model->insts()[i].text;
+  // The VGPR written under the whole-wave EXEC is written on lanes outside the entry EXEC.
+  EXPECT_TRUE(model->vwritten_wide_before(7).test(2));
+  EXPECT_FALSE(model->vwritten_wide_before(7).test(1));
+  EXPECT_TRUE(model->exec_is_entry_before(7));
+  std::filesystem::remove_all(dir);
+}
+
+TEST(IsaDiffLanes, LanesStayUndefinedAcrossARestoredExec) {
+  const std::string dir = temp_dir("fi_exec_restored");
+  const LaneTarget t = kLaneTargets[0];
+  const PairOptions o = lane_kernel_options(t);
+  // EXEC is saved, widened and restored before the region; the whole-wave section writes v3
+  // only. EXEC is the dispatch EXEC again, and v2/v0 stay lane-undefined.
+  const std::vector<std::string> prep = {"s_or_saveexec_b32 s10, -1", "v_mov_b32_e32 v3, 0",
+                                         "s_mov_b32 exec_lo, s10"};
+  auto with = [&](const std::vector<std::string> &ops) {
+    std::vector<std::string> body = prep;
+    body.insert(body.end(), ops.begin(), ops.end());
+    return lane_kernel(t, body);
+  };
+  const std::string old_s =
+      with(fi_permlane({"v_mov_b32_e32 v0, s2", "v_mov_b32_e32 v2, s2"}, "v2"));
+  const std::string new_s = with(fi_permlane({"v_mov_b32_e32 v0, s2"}, "v0"));
+  EXPECT_EQ(verdict_of(dir, "f", old_s, new_s, o), "NO_MISMATCH_FOUND/ESTABLISHED");
+  auto data = case_of(dir, "f", old_s, new_s, o);
+  ASSERT_TRUE(data && !data->regions.empty());
+  EXPECT_TRUE(data->regions[0].contract.exec_nonzero);
+  EXPECT_TRUE(data->regions[0].contract.vundef_inactive_old.test(2));
+  // Read v3 instead: its lanes outside the dispatch EXEC were written, so they are defined.
+  const std::string old3 =
+      with(fi_permlane({"v_mov_b32_e32 v0, s2", "v_mov_b32_e32 v3, s2"}, "v3"));
+  auto d3 = case_of(dir, "f", old3, new_s, o);
+  ASSERT_TRUE(d3 && !d3->regions.empty());
+  EXPECT_FALSE(d3->regions[0].contract.vundef_inactive_old.test(3));
   std::filesystem::remove_all(dir);
 }
 

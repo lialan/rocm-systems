@@ -537,12 +537,30 @@ RegionPair build_region(const KernelModel &om, const KernelModel &nm, const Cand
       k.vactive_only = k.vobservable & ~csr;
     }
     // A callable function returns every VGPR's lanes that were inactive at the call site
-    // unchanged. Where nothing after the exit writes EXEC or such a lane, those at the exit
-    // are what the caller gets: keep them relative to each side's own input.
-    auto final_lanes = [](const KernelModel &m, const Span &s) {
-      return s.begin < s.end ? m.inactive_final_after(s.end - 1) : m.inactive_final_before(s.cut);
+    // unchanged. Those at the exit are what the caller gets when nothing after it writes
+    // EXEC or such a lane, or when nothing after it writes a lane outside the entry EXEC
+    // and the case shows the entry EXEC (EXEC is it at the region's entry or exit): keep
+    // them relative to each side's own input.
+    auto at_exit = [](const KernelModel &m, const Span &s, auto after, auto before) {
+      return s.begin < s.end ? (m.*after)(s.end - 1) : (m.*before)(s.cut);
     };
-    if (keeps_caller_lanes(om, nm) && final_lanes(om, c.o) && final_lanes(nm, c.n))
+    auto keep_at = [&](bool final_o, bool final_n, bool entry_o, bool entry_n, bool eq_o,
+                       bool eq_n) {
+      return keeps_caller_lanes(om, nm) &&
+             ((final_o && final_n) || (entry_o && entry_n && (k.exec_nonzero || (eq_o && eq_n))));
+    };
+    if (keep_at(
+            at_exit(om, c.o, &KernelModel::inactive_final_after,
+                    &KernelModel::inactive_final_before),
+            at_exit(nm, c.n, &KernelModel::inactive_final_after,
+                    &KernelModel::inactive_final_before),
+            at_exit(om, c.o, &KernelModel::entry_lanes_final_after,
+                    &KernelModel::entry_lanes_final_before),
+            at_exit(nm, c.n, &KernelModel::entry_lanes_final_after,
+                    &KernelModel::entry_lanes_final_before),
+            at_exit(om, c.o, &KernelModel::exec_is_entry_after, &KernelModel::exec_is_entry_before),
+            at_exit(nm, c.n, &KernelModel::exec_is_entry_after,
+                    &KernelModel::exec_is_entry_before)))
       k.vkeep_inactive = range;
     k.vwrites_old = union_vwrites(om, c.o);
     k.vwrites_new = union_vwrites(nm, c.n);
@@ -557,11 +575,14 @@ RegionPair build_region(const KernelModel &om, const KernelModel &nm, const Cand
                       "); identity R_out is not justified";
     }
     if (k.vkeep_inactive.any())
-      k.sources.push_back({"lanes outside EXEC at the exit reach the caller unchanged (nothing "
-                           "after it writes EXEC or such a lane): a callable function keeps "
-                           "every VGPR's lanes inactive at the call site, so new keeps them "
-                           "where old does and writes old's values where old writes",
-                           "AMDGPU calling convention; KernelModel inactive_final"});
+      k.sources.push_back(
+          {std::string("lanes outside the entry EXEC (") +
+               (k.exec_nonzero ? "EXEC at the region's entry" : "EXEC at the exit") +
+               ") reach the caller unchanged after the exit: a callable "
+               "function keeps every VGPR's lanes inactive at the call site, "
+               "so new keeps them where old does and writes old's values "
+               "where old writes",
+           "AMDGPU calling convention; KernelModel EXEC classes"});
     k.sources.push_back({"vector registers v0.." + vgpr_name(k.vgpr_count - 1) +
                              " are tracked on all 64 lanes; vgpr_entry_equal/vgpr_observable "
                              "come from VGPR liveness, in which a write never kills (lanes "
@@ -783,8 +804,10 @@ RegionPair build_region(const KernelModel &om, const KernelModel &nm, const Cand
       ex.vobservable = vo | vn;
       if (om.exec_stable_before(to) && nm.exec_stable_before(tn))
         ex.vactive_only = ex.vobservable & ~csr;
-      if (keeps_caller_lanes(om, nm) && om.inactive_final_before(to) &&
-          nm.inactive_final_before(tn))
+      if (keeps_caller_lanes(om, nm) &&
+          ((om.inactive_final_before(to) && nm.inactive_final_before(tn)) ||
+           (om.entry_lanes_final_before(to) && nm.entry_lanes_final_before(tn) &&
+            (k.exec_nonzero || (om.exec_is_entry_before(to) && nm.exec_is_entry_before(tn))))))
         ex.vkeep_inactive = vrange;
       if (region.status == RegionStatus::Ready && (lo != ln || vo != vn)) {
         region.status = RegionStatus::Inconclusive;

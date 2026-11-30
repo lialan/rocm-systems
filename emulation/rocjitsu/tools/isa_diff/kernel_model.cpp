@@ -384,6 +384,7 @@ std::unique_ptr<KernelModel> KernelModel::build(const Artifact &artifact, std::s
   const auto t_dataflow = std::chrono::steady_clock::now();
   model->decode_cfg_ns_ = static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(t_dataflow - t_decode).count());
+  model->compute_exec_classes();
   model->compute_exec_stability();
   model->compute_liveness();
   model->compute_undefined();
@@ -649,8 +650,8 @@ void KernelModel::compute_undefined() {
   vwritten_before_ = written_before<VSet>(blocks_, insts_.size(), [&](size_t i) {
     return insts_[i].fx.unknown_effect ? vall : insts_[i].fx.vwrites;
   });
-  vwritten_wide_before_ = written_before<VSet>(blocks_, insts_.size(),
-                                               [&](size_t i) { return wide_vwrites(insts_[i]); });
+  vwritten_wide_before_ =
+      written_before<VSet>(blocks_, insts_.size(), [&](size_t i) { return entry_lane_writes(i); });
   written_before_ = written_before<LocSet>(blocks_, insts_.size(), [&](size_t i) {
     return insts_[i].fx.unknown_effect ? all_locs() : insts_[i].fx.writes;
   });
@@ -959,12 +960,215 @@ bool full_vgpr_write(const InstRef &r) {
 
 } // namespace
 
+VSet KernelModel::entry_lane_writes(size_t i) const {
+  VSet w = wide_vwrites(insts_[i]);
+  if (exec_class_before(i) == ExecClass::Unknown)
+    w |= insts_[i].fx.vwrites;
+  return w;
+}
+
+namespace {
+
+using Cls = KernelModel::ExecClass;
+
+/// Bitwise AND / OR / XOR of two values of known classes (relative to the entry EXEC).
+Cls cls_and(Cls a, Cls b) {
+  if (a == Cls::Equal && b == Cls::Equal)
+    return Cls::Equal;
+  return a != Cls::Unknown || b != Cls::Unknown ? Cls::Subset : Cls::Unknown;
+}
+Cls cls_or(Cls a, Cls b) {
+  if (a == Cls::Unknown || b == Cls::Unknown)
+    return Cls::Unknown;
+  return a == Cls::Equal || b == Cls::Equal ? Cls::Equal : Cls::Subset;
+}
+Cls cls_xor(Cls a, Cls b) {
+  return a != Cls::Unknown && b != Cls::Unknown ? Cls::Subset : Cls::Unknown;
+}
+Cls cls_meet(Cls a, Cls b) { return std::min(a, b); }
+
+/// The operation of a scalar instruction's mnemonic, without the "s_" prefix and the size
+/// or saveexec/wrexec suffix ("and", "andn2", "and_not1", ...).
+std::string_view scalar_op(std::string_view m, std::string_view suffix) {
+  const size_t at = m.find(suffix);
+  return at == std::string_view::npos || at < 2 ? std::string_view{} : m.substr(2, at - 2);
+}
+
+/// EXEC after "EXEC = S0 op EXEC" (the saveexec/wrexec forms) for EXEC of class @p e and
+/// S0 of class @p s.
+Cls exec_op(std::string_view op, Cls e, Cls s) {
+  if (op == "and")
+    return cls_and(e, s);
+  if (op == "or")
+    return cls_or(e, s);
+  if (op == "xor")
+    return cls_xor(e, s);
+  if (op == "andn2" || op == "and_not1") // S0 & ~EXEC
+    return s != Cls::Unknown ? Cls::Subset : Cls::Unknown;
+  if (op == "andn1" || op == "and_not0") // ~S0 & EXEC
+    return e != Cls::Unknown ? Cls::Subset : Cls::Unknown;
+  return Cls::Unknown;
+}
+
+} // namespace
+
+void KernelModel::compute_exec_classes() {
+  const size_t n = insts_.size();
+  exec_class_before_.assign(n, ExecClass::Unknown);
+  exec_class_after_.assign(n, ExecClass::Unknown);
+  if (n == 0 || !cfg_complete_)
+    return;
+  const bool wave64 = artifact_.target.wave_size == 64;
+  using State = std::array<Cls, kNumLocs>;
+  auto exec_of = [&](const State &s) {
+    return wave64 ? cls_meet(s[kLocExecLo], s[kLocExecHi]) : s[kLocExecLo];
+  };
+  State init;
+  init.fill(Cls::Unknown);
+  init[kLocExecLo] = init[kLocExecHi] = Cls::Equal;
+  // Only operations of the wave's mask width carry a class (a 32-bit move of half a wave64
+  // mask is not an EXEC copy).
+  const std::string_view width = wave64 ? "_b64" : "_b32";
+  auto transfer = [&](size_t i, State &s) {
+    const InstRef &r = insts_[i];
+    if (r.fx.unknown_effect) {
+      s.fill(Cls::Unknown);
+      return;
+    }
+    if (!r.inst) { // an inline-asm def: what it writes holds anything
+      for (unsigned l = 0; l < kNumLocs; ++l)
+        if (r.fx.writes.test(l))
+          s[l] = Cls::Unknown;
+      return;
+    }
+    if (r.fx.writes.none())
+      return;
+    const std::string_view m = r.mnemonic;
+    std::vector<Cls> src;
+    for (const SourceOperand &so : source_operands(*r.inst, artifact_.target)) {
+      if (so.fieldless)
+        continue;
+      if (so.constant)
+        src.push_back(*so.constant == 0 ? Cls::Subset : Cls::Unknown);
+      else if (so.locs.any()) {
+        Cls c = Cls::Equal;
+        for (unsigned l = 0; l < kNumLocs; ++l)
+          if (so.locs.test(l))
+            c = cls_meet(c, s[l]);
+        src.push_back(c);
+      } else
+        src.push_back(Cls::Unknown);
+    }
+    auto arg = [&](size_t k) { return k < src.size() ? src[k] : Cls::Unknown; };
+    const Cls e = exec_of(s);
+    LocSet exec;
+    exec.set(kLocExecLo);
+    exec.set(kLocExecHi);
+    LocSet dest = r.fx.writes;
+    dest.reset(kLocScc);
+    Cls exec_new = Cls::Unknown, dest_cls = Cls::Unknown;
+    bool sized = m.find(width) != std::string_view::npos;
+    if (m.find("_saveexec") != std::string_view::npos) {
+      exec_new = sized ? exec_op(scalar_op(m, "_saveexec"), e, arg(0)) : Cls::Unknown;
+      dest_cls = sized ? e : Cls::Unknown; // the old EXEC
+      dest &= ~exec;
+    } else if (m.find("_wrexec") != std::string_view::npos) {
+      exec_new = sized ? exec_op(scalar_op(m, "_wrexec"), e, arg(0)) : Cls::Unknown;
+      dest_cls = exec_new;
+      dest &= ~exec;
+    } else if (m.rfind("v_cmpx", 0) == 0) {
+      exec_new = e != Cls::Unknown ? Cls::Subset : Cls::Unknown;
+      dest &= ~exec;
+    } else if (sized) {
+      const std::string_view op = scalar_op(m, width);
+      if (op == "mov")
+        dest_cls = arg(0);
+      else if (op == "cmov") { // keeps its destination or takes S0
+        Cls old = Cls::Equal;
+        for (unsigned l = 0; l < kNumLocs; ++l)
+          if (dest.test(l))
+            old = cls_meet(old, s[l]);
+        dest_cls = cls_meet(old, arg(0));
+      } else if (op == "and")
+        dest_cls = cls_and(arg(0), arg(1));
+      else if (op == "or")
+        dest_cls = cls_or(arg(0), arg(1));
+      else if (op == "xor")
+        dest_cls = cls_xor(arg(0), arg(1));
+      else if (op == "andn2" || op == "and_not1") // S0 & ~S1
+        dest_cls = arg(0) != Cls::Unknown ? Cls::Subset : Cls::Unknown;
+      else if (op == "cselect")
+        dest_cls = cls_meet(arg(0), arg(1));
+      if (dest.test(kLocExecLo) || dest.test(kLocExecHi)) {
+        exec_new = dest_cls;
+        dest &= ~exec;
+      }
+    }
+    for (unsigned l = 0; l < kNumLocs; ++l)
+      if (dest.test(l))
+        s[l] = dest_cls;
+    if ((r.fx.writes & exec).any())
+      s[kLocExecLo] = s[kLocExecHi] = exec_new;
+  };
+  // Forward must-analysis: greatest fixpoint from "equal" everywhere; joins take the meet.
+  const size_t nb = blocks_.size();
+  State top;
+  top.fill(Cls::Equal);
+  std::vector<State> out(nb, top);
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (uint32_t b = 0; b < nb; ++b) {
+      State s = top;
+      bool any = false;
+      if (blocks_[b].first == 0) {
+        s = init;
+        any = true;
+      }
+      for (uint32_t p : blocks_[b].predecessors) {
+        for (unsigned l = 0; l < kNumLocs; ++l)
+          s[l] = any ? cls_meet(s[l], out[p][l]) : out[p][l];
+        any = true;
+      }
+      if (!any)
+        s.fill(Cls::Unknown);
+      for (size_t i = blocks_[b].first; i < blocks_[b].end; ++i)
+        transfer(i, s);
+      if (s != out[b]) {
+        out[b] = s;
+        changed = true;
+      }
+    }
+  }
+  for (uint32_t b = 0; b < nb; ++b) {
+    State s = top;
+    bool any = false;
+    if (blocks_[b].first == 0) {
+      s = init;
+      any = true;
+    }
+    for (uint32_t p : blocks_[b].predecessors) {
+      for (unsigned l = 0; l < kNumLocs; ++l)
+        s[l] = any ? cls_meet(s[l], out[p][l]) : out[p][l];
+      any = true;
+    }
+    if (!any)
+      s.fill(Cls::Unknown);
+    for (size_t i = blocks_[b].first; i < blocks_[b].end; ++i) {
+      exec_class_before_[i] = exec_of(s);
+      transfer(i, s);
+      exec_class_after_[i] = exec_of(s);
+    }
+  }
+}
+
 void KernelModel::compute_exec_stability() {
   const size_t n = insts_.size();
   exec_stable_after_.assign(n, false);
   exec_stable_before_.assign(n, false);
   inactive_final_after_.assign(n, false);
   inactive_final_before_.assign(n, false);
+  entry_final_after_.assign(n, false);
+  entry_final_before_.assign(n, false);
   if (n == 0)
     return;
   LocSet exec;
@@ -972,30 +1176,36 @@ void KernelModel::compute_exec_stability() {
   exec.set(kLocExecHi);
   // Greatest fixpoints: start from "stable" ("final") everywhere and remove what reaches
   // a change.
-  std::vector<bool> block_in(blocks_.size(), true), final_in(blocks_.size(), true);
+  std::vector<bool> block_in(blocks_.size(), true), final_in(blocks_.size(), true),
+      entry_in(blocks_.size(), true);
   bool changed = true;
   for (unsigned round = 0; changed && round < 4096; ++round) {
     changed = false;
     for (size_t bi = blocks_.size(); bi-- > 0;) {
       const BlockInfo &b = blocks_[bi];
-      bool stable = !b.unknown_successor, fin = !b.unknown_successor;
+      bool stable = !b.unknown_successor, fin = !b.unknown_successor, ent = !b.unknown_successor;
       for (uint32_t s : b.successors) {
         stable = stable && block_in[s];
         fin = fin && final_in[s];
+        ent = ent && entry_in[s];
       }
       for (size_t i = b.end; i-- > b.first;) {
         exec_stable_after_[i] = stable;
         inactive_final_after_[i] = fin;
+        entry_final_after_[i] = ent;
         const InstRef &r = insts_[i];
         const bool writes_exec = (r.fx.writes & exec).any();
         stable = stable && !writes_exec && !crosses_lanes(r);
         fin = fin && !writes_exec && !r.fx.unknown_effect && wide_vwrites(r).none();
+        ent = ent && !r.fx.unknown_effect && entry_lane_writes(i).none();
         exec_stable_before_[i] = stable;
         inactive_final_before_[i] = fin;
+        entry_final_before_[i] = ent;
       }
-      if (block_in[bi] != stable || final_in[bi] != fin) {
+      if (block_in[bi] != stable || final_in[bi] != fin || entry_in[bi] != ent) {
         block_in[bi] = stable;
         final_in[bi] = fin;
+        entry_in[bi] = ent;
         changed = true;
       }
     }

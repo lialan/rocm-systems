@@ -571,14 +571,22 @@ it under `artifacts.*.callable_function`.
   Caller-saved registers (s0-s29, v0-v39 beyond the return value, VCC, M0, SCC) are
   dead after the return, apart from those inactive lanes. A rewrite that clobbers a
   callee-saved register is a mismatch.
-- **Inactive lanes at a return.** Where nothing after a region's exit writes EXEC or a lane
-  outside it (no lane write such as `v_writelane`, no unknown effect), the lanes outside
-  EXEC there are the ones the caller gets back (`vgpr_keep_inactive`, every VGPR in the
-  region's range). Each side is compared with its own input: where old keeps such a lane
-  new must keep it, and where old writes one (a whole-wave restore) new must write the
-  same value. Exits followed by EXEC writes do not check this, since the lanes may still
-  change there (a whole-wave save before a restore); a later exit, or the whole function,
-  does.
+- **Inactive lanes at a return.** The lanes outside the entry EXEC at a region's exit are
+  the ones the caller gets back (`vgpr_keep_inactive`, every VGPR in the region's range)
+  when nothing after the exit can write them. That is the case if nothing after it writes
+  EXEC or a lane outside EXEC, or if nothing after it writes a VGPR lane outside the entry
+  EXEC (no lane write such as `v_writelane`, no VGPR write while EXEC may exceed the entry
+  EXEC, no unknown effect) and EXEC is the entry EXEC at the region's entry or exit.
+  - **EXEC classes.** A forward analysis knows whether EXEC equals the entry EXEC, is a
+    subset of it, or is unknown. It follows saved copies (`s_*_saveexec`,
+    `s_mov sN, exec`), narrowing (`s_and_saveexec`, `v_cmpx`, `s_and`/`s_andn2` of EXEC) and
+    restores (`s_mov`/`s_or exec, sN`). An if/else after the exit leaves the lanes alone. A
+    whole-wave section (`s_or_saveexec -1`) may save and restore them, so its exits do not
+    check them; a later exit, or the whole function, does.
+  - Each side is compared with its own input. Where old keeps such a lane, new must keep
+    it. Where old writes one (a whole-wave restore), new must write the same value. The
+    entry EXEC is EXEC at the region's entry when that is it on both sides
+    (`exec_nonzero`), else EXEC at the exit.
 - **Entry.** Both sides enter with the same caller state, so the composition check starts
   from full equality, as for a kernel. MODE at entry is `--function-mode` (default
   `0x3f0`: LLVM's default function mode, denormals kept, DX10_CLAMP and IEEE on).
@@ -856,13 +864,15 @@ switch for the stricter reading.
     (`v_permlane*` with `fi`, DPP with `fi:1`, `v_readlane`) can still read a lane nothing
     ever wrote. Such lanes are undefined too (`vgpr_undef_inactive_old/new`), per side,
     when all of these hold:
-    - EXEC is still the entry EXEC on every path to the region, on both sides, and an
-      input equal on both (`exec_nonzero`). Every VGPR write since the entry was then
-      predicated by it.
+    - EXEC is the entry EXEC on every path to the region, on both sides, and an input
+      equal on both (`exec_nonzero`). The EXEC classes (see "Callable functions") follow
+      saves and restores, so this also holds after an if/else or a restored whole-wave
+      section.
     - The CFG is complete, and the register is live-in, in the tracked range, and not
-      written on lanes outside EXEC on any path from the entry. Lane writes are
-      `v_writelane`, matrix instructions (MFMA/SMFMAC/WMMA), the gfx950 permlane swaps,
-      inline asm and unknown effects.
+      written on a lane outside the entry EXEC on any path from the entry. Such writes are
+      lane writes (`v_writelane`, matrix instructions (MFMA/SMFMAC/WMMA), the gfx950
+      permlane swaps, inline asm, unknown effects) and any VGPR write while EXEC may exceed
+      the entry EXEC (inside a whole-wave section).
     - A kernel: every VGPR, the workitem IDs v0-v2 included (they exist only on the lanes
       active at dispatch).
     - A callable function (C or gfx convention): every VGPR except the callee-saved ones

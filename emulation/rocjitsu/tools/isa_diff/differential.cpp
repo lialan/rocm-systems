@@ -525,9 +525,9 @@ std::string compare_pair(const RegionPair &region, const MachineState &init_old,
   std::string keep_detail;
   if (vkeep.any()) {
     const Target t = k.gpu().value_or(Target{});
-    const uint64_t exec =
-        uint64_t{final_old.get(kLocExecLo)} |
-        (t.wave_size == 64 ? uint64_t{final_old.get(kLocExecHi)} << 32 : uint64_t{0});
+    const MachineState &es = k.exec_nonzero ? init_old : final_old;
+    const uint64_t exec = uint64_t{es.get(kLocExecLo)} |
+                          (t.wave_size == 64 ? uint64_t{es.get(kLocExecHi)} << 32 : uint64_t{0});
     const uint64_t outside = ~exec & (t.wave_size == 64 ? ~uint64_t{0} : 0xffffffffull);
     const unsigned nk = std::min({nv, init_old.vgpr_count, init_new.vgpr_count});
     for (unsigned r = 0; r < nk; ++r) {
