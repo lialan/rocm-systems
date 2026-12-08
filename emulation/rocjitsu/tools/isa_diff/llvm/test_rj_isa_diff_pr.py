@@ -472,6 +472,37 @@ def main():
                 failures.append(
                     f"parse_run({run_line!r}) target {got}, expected {want_target}"
                 )
+        # update_llc_test_checks ends a CHECK body at the last instruction, before
+        # .cfi_endproc: a frame the body opens is closed after the function.
+        for body, want in (
+            ([".cfi_startproc", "s_endpgm"], 1),
+            ([".cfi_startproc", "s_setpc_b64 s[30:31]", ".cfi_endproc"], 1),
+            (["s_endpgm"], 0),
+        ):
+            listing = drv.synthesize("cfi_fn", body)
+            if listing.count(".cfi_endproc") != want:
+                failures.append(
+                    f"synthesize({body}): {listing.count('.cfi_endproc')} "
+                    f".cfi_endproc, expected {want}:\n{listing}"
+                )
+            elif a.llvm_bin:
+                mc = subprocess.run(
+                    [
+                        str(Path(a.llvm_bin) / "llvm-mc"),
+                        "-triple=amdgcn-amd-amdhsa",
+                        "-mcpu=gfx950",
+                        "-filetype=obj",
+                        "-o",
+                        "/dev/null",
+                    ],
+                    input=listing,
+                    capture_output=True,
+                    text=True,
+                )
+                if mc.returncode:
+                    failures.append(
+                        f"llvm-mc rejects synthesize({body}): {mc.stderr[-300:]}"
+                    )
         passing = [
             {"status": "NO_MISMATCH_FOUND", "coverage": "COMPLETE_FOR_DECLARED_SCOPE"}
         ]

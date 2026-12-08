@@ -848,6 +848,11 @@ def synthesize(name, body):
         l if l.endswith(":") and not l.startswith(";") else "\t" + l for l in body
     ]
     lines += [".Lrj_func_end:", f"\t.size\t{name}, .Lrj_func_end-{name}"]
+    # A CHECK body ends at the last instruction, before llc's .cfi_endproc: close the
+    # frames it opens after the function, as llc does (llvm-mc rejects an open frame).
+    code = [l.split(";")[0].strip() for l in body]
+    opened = code.count(".cfi_startproc") - code.count(".cfi_endproc")
+    lines += ["\t.cfi_endproc"] * max(opened, 0)
     if refs:
         lines += ['\t.section\t.rodata,"a",@progbits', "\t.p2align\t4"]
         for r in refs:
