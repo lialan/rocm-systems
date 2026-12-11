@@ -172,6 +172,8 @@ For each region pair (`case.json` → `regions[].contract`):
   and trap/wave state are fixed and must be preserved. The sticky arithmetic exception
   flags (TRAPSTS.EXCP bits 0-6) are excluded: VALU arithmetic sets them, and LLVM's
   default floating-point environment gives them no meaning.
+- **MODE at region entry** (`mode_old`/`mode_new`): each side's MODE register at the
+  region entry; the isolated run starts with it. See "MODE at region entry".
 - **Effect check**: each side may change only its `declared_writes_*`. Any other
   change is a `HARNESS_ERROR`, because it means the effect model is wrong.
 - **Pending effects** (`pending_effects`): memory operations that may still be in flight,
@@ -186,6 +188,26 @@ For each region pair (`case.json` → `regions[].contract`):
     leave the contract unaffected.
   - `CONFLICT` and `UNKNOWN` leave the context unresolved: the isolated run completes
     every access at once, and real hardware might not.
+  - `pending_old`/`pending_new` give the same state per side in structured form; both are
+    present when `pending_effects` is not `NONE` (a side with nothing in flight is `[]`).
+    One entry per wait counter with a nonzero bound:
+    - `counter`: RocJITsu's name for it on the target (`vmcnt`, `lgkmcnt`, `vscnt`,
+      `loadcnt`, `storecnt`, `dscnt`, `kmcnt`, ...);
+    - `count`: upper bound of its outstanding operations (1-63, saturating);
+    - `kinds`: what they do, a subset of `load`, `store`, `atomic`, `prefetch`, `other`
+      in that order;
+    - `dests`, `vgpr_dests`: every scalar location and VGPR/AGPR they may still write;
+    - `unknown_effects`: one has effects the model cannot name (destinations may be
+      incomplete);
+    - `ops`: every instruction whose operation may still be outstanding on the counter,
+      oldest PC first, each with `pc`, `asm`, `kind`, `dests`, `vgpr_dests` and
+      `unknown_effects` (its own). At most `count` of them are in flight at once; an
+      instruction counted by two counters is listed under both;
+    - `ops_complete`: false when some are not known (code reached through a branch the
+      CFG cannot resolve).
+
+    The text in the `pending_effects_analysis` source is informational; its example
+    producer may already have retired.
 - **Composition** (`composition`): a forward must-equality analysis from the kernel entry,
   through common code and upstream regions' R_out, must establish every `entry_equal`
   location (`HOLDS`). Otherwise it reports `FAILS`, naming the missing locations.
@@ -220,6 +242,61 @@ result keeps its local mismatch, and `expansion.resolution` records the outcome:
 - `NO_EXPANSION_AVAILABLE`.
 
 `--context N` still adds manual backward context to every base region.
+
+## Widened regions
+
+`test` writes the variant that resolves a base region into `case.json` as an ordinary
+region, so a consumer of `regions` and the results alone can tell what to prove:
+- The widened region is the variant unchanged (`id` `r<k>.ctx-b<B>f<F>`, `parent`,
+  `context_before`, `context_after`, words, contract, `prepared_key`), placed right after
+  its base region, plus:
+  - `widens`: the base region's id;
+  - `widening`: `region_test_status` (the base region's verdict, `LOCAL_MISMATCH`) and
+    `region_first_mismatch`; this region's `test_status` (`NO_MISMATCH_FOUND`),
+    `contract_status`, `coverage_scope` and `valid_pairs`; the `seed` and `cases` budget;
+    `choice`, the rule below.
+- The base region stays, with its verdict, and gets `widened_by`: the widened region's
+  id. Regions without a widened region have no `widened_by`.
+- `results.json` lists the widened region's result right after its base region's, with
+  `widens` set. It is the variant's run with the base region's seed and budget.
+- Choice: the first variant without a mismatch in the order `test` tries them, which is
+  fewest common instructions added (`context_before + context_after`), then fewest added
+  before. For a given case and seed it is deterministic.
+- Consumer rule: prove each region whose result is `NO_MISMATCH_FOUND`. A
+  `LOCAL_MISMATCH` region with a non-empty `widened_by` is covered by that region; one
+  without stays a mismatch.
+- `analyze` never writes widened regions. Each `test` run derives them again for the
+  regions it tests (stale ones are replaced), and rewrites `case.json` only when this
+  changes it. `--region <widened id>` tests one on its own.
+
+## MODE at region entry
+
+`mode_old`/`mode_new` are each side's MODE at the region entry, from a forward dataflow
+over the whole function:
+- It starts from the entry MODE: the kernel descriptor's `compute_pgm_rsrc1`, the
+  assembler defaults for raw words, or `--function-mode` for a callable function.
+- It folds every MODE writer on the way:
+  - `s_setreg_imm32_b32` and `s_setreg_b32` on `HW_REG_MODE` (`HW_REG_WAVE_MODE`):
+    the field they name. `s_setreg_b32` counts only when its SGPR is a known constant on
+    every path (a must-analysis of constants, masks and shifts; `s_getreg_b32` of MODE
+    reads the current value). On gfx1250 they also write bits 19:12 from the unshifted
+    source (RocJITsu's `setreg_vgpr_msb_fixup`).
+  - `s_round_mode` (bits 3:0), `s_denorm_mode` (7:4), `s_set_vgpr_msb` (19:12),
+    `s_set_gpr_idx_on`/`off` (27) and `s_setvskip` (28).
+- Paths join bitwise: a bit is known when every path agrees.
+- After a call (`s_swappc_b64`, `s_call_b64`) every bit is unknown. AMDGPUUsage
+  ("Call Convention", the MODE register on function entry and exit) promises only the
+  floating-point rounding mode set by `llvm.set.rounding` (or round to nearest even),
+  which the callee may itself change, and leaves the other fields "TBD".
+- When the CFG is incomplete, the MODE at every branch it cannot resolve meets into every
+  instruction.
+
+Unknown bits are listed in `mode_unknown_old`/`mode_unknown_new` (absent when everything
+is known; the matching bits of `mode_*` are 0), and the region is `INCONCLUSIVE` with
+reason `INCONCLUSIVE_MODE`: it is not run with a guessed MODE. The `sources` entry
+`mode_old/mode_new = MODE at region entry: ...` names the writers that ran before the
+region. The whole-function region and the entry-prefix diagnostic regions start at the
+function entry, with its MODE.
 
 ## Control flow
 
@@ -390,9 +467,10 @@ VGPRs are part of the state, with all 64 lanes of each one (32 on wave32).
   - The effect model also covers VGPRs: each side may change only its
     `vgpr_writes_*`.
   - Counterexamples list the differing lanes.
-- **MODE.** Each side starts in its own kernel's MODE: round and denorm modes,
-  DX10_CLAMP and IEEE, from the descriptor's `compute_pgm_rsrc1`. These are
-  `mode_old`/`mode_new` in the contract. Raw word streams use the assembler defaults.
+- **MODE.** Each side starts in its own MODE at the region entry (`mode_old`/`mode_new`,
+  see "MODE at region entry"): the kernel's round and denorm modes, DX10_CLAMP and IEEE
+  from the descriptor's `compute_pgm_rsrc1` (raw word streams: the assembler defaults),
+  updated by the MODE writes before the region.
 - **Composition.** Must-equality is tracked per VGPR. A VALU write is equal when all
   its inputs and its destination's previous value are equal.
 - **Pending memory.** VGPR destinations of outstanding loads count: a region reading
@@ -591,9 +669,11 @@ it under `artifacts.*.callable_function`.
     entry EXEC is EXEC at the region's entry when that is it on both sides
     (`exec_nonzero`), else EXEC at the exit.
 - **Entry.** Both sides enter with the same caller state, so the composition check starts
-  from full equality, as for a kernel. MODE at entry is `--function-mode` (default
-  `0x3f0`: LLVM's default function mode, denormals kept, DX10_CLAMP and IEEE on).
-- **Calls** (`s_swappc_b64`) stay unknown successors: everything is live there.
+  from full equality, as for a kernel. MODE at the function entry is `--function-mode`
+  (default `0x3f0`: LLVM's default function mode, denormals kept, DX10_CLAMP and IEEE
+  on); a region starts with the MODE at its own entry ("MODE at region entry").
+- **Calls** (`s_swappc_b64`) stay unknown successors: everything is live there. MODE is
+  unknown after a call, so a region after one is `INCONCLUSIVE_MODE`.
 - A kernel body without its descriptor (as in LLVM test CHECK lines) also loads as a
   function symbol; it ends at `s_endpgm`, where nothing is live.
 
@@ -1199,6 +1279,8 @@ memory fault.
   - change hunks, unresolved items, and regions (original words, PCs, disassembly);
   - contracts and `prepared_key`;
   - expansion variants and diagnostic regions;
+  - after `test`: widened regions and `widened_by` (see "Widened regions"; `test`
+    rewrites the file only when they change);
   - the analysis cost split: `compile_ns`, `parse_ns`, `decode_cfg_ns`, `dataflow_ns`,
     `align_classify_ns`, `plan_ns`.
 - `results.json`:

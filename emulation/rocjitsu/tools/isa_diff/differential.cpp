@@ -1384,7 +1384,8 @@ void build_initial_states(const RegionContract &contract, const Sample &sample, 
     old_state.asm_seed = aseed;
     new_state.asm_seed = aseed;
   }
-  // Each side starts in its own kernel's MODE (FP rounding/denormals, DX10_CLAMP, IEEE).
+  // Each side starts in its own MODE at the region entry (FP rounding/denormals, DX10_CLAMP,
+  // IEEE, VGPR MSBs).
   old_state.frame.mode = contract.mode_old;
   new_state.frame.mode = contract.mode_new;
   // What the target does not have stays zero: s102-s105 on GFX9, lanes 32-63 on wave32.
@@ -1418,6 +1419,8 @@ Json RegionResult::to_json() const {
     j.set("pending_effects", pending_effects);
   if (!composition.empty())
     j.set("composition", composition);
+  if (!widens.empty())
+    j.set("widens", widens);
   if (!resolution.empty()) {
     Json e = Json::object();
     e.set("resolution", resolution);
@@ -1653,6 +1656,14 @@ RegionResult test_region(const RegionPair &region, const TestOptions &options,
     r.test_status = region.status == RegionStatus::Unsupported ? TestStatus::Unsupported
                                                                : TestStatus::Inconclusive;
     r.reason = region.reason;
+    return r;
+  }
+  if (!region.contract.mode_known()) { // a hand-written contract: never run a guessed MODE
+    r.test_status = TestStatus::Inconclusive;
+    r.reason =
+        "INCONCLUSIVE_MODE: the contract leaves MODE bits unknown at the region entry (old " +
+        hex32(region.contract.mode_unknown_old) + ", new " +
+        hex32(region.contract.mode_unknown_new) + ")";
     return r;
   }
 

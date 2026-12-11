@@ -1143,7 +1143,9 @@ TEST(IsaDiffBoundary, OffByOneAgainstALiteralIsAlwaysCaught) {
   for (uint64_t seed : {1u, 2u, 3u, 99u}) {
     SCOPED_TRACE(seed);
     TestRun r = run(bug, /*cases=*/0, seed);
-    ASSERT_EQ(r.results.size(), 1u);
+    // r0, and the widened region that runs to s_endpgm, where nothing is live.
+    ASSERT_EQ(r.results.size(), 2u);
+    EXPECT_EQ(r.results[1].widens, "r0");
     EXPECT_EQ(r.results[0].random.cases, 0u);
     EXPECT_EQ(r.results[0].test_status, TestStatus::LocalMismatch);
     EXPECT_GT(r.results[0].boundary.mismatches, 0u);
@@ -1245,6 +1247,63 @@ TEST(IsaDiffPending, DisjointWaitedAndPartiallyWaitedLoads) {
   EXPECT_FALSE(model->pending_before(5).any()); // after s_waitcnt lgkmcnt(0)
 }
 
+TEST(IsaDiffPending, StructuredPendingFieldsNameEveryOperationInFlight) {
+  // One scalar load in flight on each side, into s10.
+  CaseData disjoint = analyze(k_pending_disjoint_old, k_pending_disjoint_new);
+  ASSERT_EQ(disjoint.regions.size(), 1u);
+  const RegionContract &k = disjoint.regions[0].contract;
+  for (const auto *side : {&k.pending_old, &k.pending_new}) {
+    ASSERT_EQ(side->size(), 1u);
+    const PendingCounter &c = side->front();
+    EXPECT_EQ(c.counter, "lgkmcnt");
+    EXPECT_EQ(c.count, 1u);
+    EXPECT_EQ(c.kinds, std::vector<std::string>{"load"});
+    EXPECT_EQ(c.dests, locs("s10"));
+    EXPECT_TRUE(c.vdests.none());
+    EXPECT_TRUE(c.ops_complete);
+    ASSERT_EQ(c.ops.size(), 1u);
+    EXPECT_EQ(c.ops[0].pc, 0u);
+    EXPECT_EQ(c.ops[0].kind, "load");
+    EXPECT_EQ(c.ops[0].dests, locs("s10"));
+  }
+  const Json kj = k.to_json();
+  EXPECT_EQ(kj["pending_old"].items()[0]["ops"].items()[0]["pc"].as_string(), "0x0");
+  std::string error;
+  auto back = RegionContract::from_json(kj, error);
+  ASSERT_TRUE(back) << error;
+  EXPECT_EQ(back->pending_old, k.pending_old);
+  EXPECT_EQ(back->pending_new, k.pending_new);
+
+  // Nothing in flight: no structured fields either.
+  CaseData waited = analyze(k_pending_waited_old, k_pending_waited_new);
+  EXPECT_TRUE(waited.regions.at(0).contract.pending_old.empty());
+  EXPECT_FALSE(waited.regions.at(0).contract.to_json().has("pending_old"));
+
+  // lgkmcnt(1) after two SMEM loads: at most one is in flight, but either may be.
+  CaseData partial = analyze(k_pending_partial_old, k_pending_partial_new);
+  const auto &pp = partial.regions.at(0).contract.pending_old;
+  ASSERT_EQ(pp.size(), 1u);
+  EXPECT_EQ(pp[0].count, 1u);
+  ASSERT_EQ(pp[0].ops.size(), 2u);
+  EXPECT_EQ(pp[0].ops[0].dests, locs("s4"));
+  EXPECT_EQ(pp[0].ops[1].dests, locs("s10"));
+
+  // vmcnt(1) after two vector loads retires the older (in order): only v5's is in flight.
+  CaseData vm = analyze(k_vmorder_old, k_vmorder_new);
+  ASSERT_EQ(vm.regions.size(), 1u);
+  const auto &pv = vm.regions[0].contract.pending_old;
+  ASSERT_EQ(pv.size(), 1u);
+  EXPECT_EQ(pv[0].counter, "vmcnt");
+  EXPECT_EQ(pv[0].count, 1u);
+  EXPECT_EQ(format_vgprs(pv[0].vdests), "v5");
+  ASSERT_EQ(pv[0].ops.size(), 1u);
+  EXPECT_EQ(pv[0].ops[0].pc, 8u);
+  EXPECT_EQ(pv[0].ops[0].kind, "load");
+  EXPECT_EQ(format_vgprs(pv[0].ops[0].vdests), "v5");
+  EXPECT_EQ(vm.regions[0].contract.to_json()["pending_old"].items()[0]["vgpr_dests"].as_string(),
+            "v5");
+}
+
 // ---------------------------------------------------------------------------
 // Composition (handoff 5.2)
 
@@ -1299,6 +1358,52 @@ TEST(IsaDiffExpansion, CompensatedLocalMismatchIsResolvedByContext) {
   EXPECT_EQ(r.report["overall"]["witness_scope"].as_string(), "NONE");
   EXPECT_EQ(r.report["regions"].items()[0]["expansion"]["resolution"].as_string(),
             "RESOLVED_BY_CONTEXT");
+
+  // The resolving variant goes into the case as a widened region, after the base region,
+  // which keeps its verdict and names it.
+  TestOptions opt;
+  opt.cases = 300;
+  opt.seed = 1;
+  std::vector<RegionResult> results;
+  CaseData widened;
+  (void)test_case(d, opt, "", &results, &widened);
+  ASSERT_EQ(widened.regions.size(), 2u);
+  EXPECT_EQ(widened.regions[0].id, "r0");
+  EXPECT_EQ(widened.regions[0].widened_by, "r0.ctx-b0f1");
+  const RegionPair &w = widened.regions[1];
+  EXPECT_EQ(w.id, "r0.ctx-b0f1");
+  EXPECT_EQ(w.widens, "r0");
+  EXPECT_EQ(w.parent, "r0");
+  EXPECT_EQ(w.status, RegionStatus::Ready);
+  EXPECT_EQ(w.widening["region_test_status"].as_string(), "LOCAL_MISMATCH");
+  EXPECT_EQ(w.widening["test_status"].as_string(), "NO_MISMATCH_FOUND");
+  EXPECT_EQ(w.widening["contract_status"].as_string(), "ESTABLISHED");
+  const RegionPair *variant = nullptr;
+  for (const auto &v : d.variants)
+    if (v.id == "r0.ctx-b0f1")
+      variant = &v;
+  ASSERT_NE(variant, nullptr);
+  EXPECT_EQ(w.prepared_key, variant->prepared_key);
+  EXPECT_EQ(w.contract.to_json().dump(), variant->contract.to_json().dump());
+  EXPECT_EQ(w.new_side.insts.size(), 2u); // s_lshl_b32 and the common s_and_b32
+  ASSERT_EQ(results.size(), 2u);
+  EXPECT_EQ(results[0].region_id, "r0");
+  EXPECT_EQ(results[0].test_status, TestStatus::LocalMismatch);
+  EXPECT_EQ(results[1].region_id, "r0.ctx-b0f1");
+  EXPECT_EQ(results[1].widens, "r0");
+  EXPECT_EQ(results[1].test_status, TestStatus::NoMismatchFound);
+  // The case file round-trips, and testing it again derives the same case.
+  std::string error;
+  auto back = CaseData::from_json(widened.to_json(), error);
+  ASSERT_TRUE(back) << error;
+  EXPECT_EQ(back->regions.at(1).widens, "r0");
+  EXPECT_EQ(back->regions.at(0).widened_by, "r0.ctx-b0f1");
+  CaseData again;
+  const Json report = test_case(*back, opt, "", nullptr, &again);
+  EXPECT_EQ(again.to_json().dump(), widened.to_json().dump());
+  EXPECT_EQ(report["overall"]["test_status"].as_string(), "NO_MISMATCH_FOUND");
+  ASSERT_EQ(report["regions"].items().size(), 2u);
+  EXPECT_EQ(report["regions"].items()[1]["widens"].as_string(), "r0");
 }
 
 TEST(IsaDiffExpansion, RealDifferencePersistsAndPrerequisiteContextResolves) {
@@ -1927,6 +2032,82 @@ TEST(IsaDiffValu, ModeIsPerSideAndMattersForFloatConversion) {
   const Mismatch &m = t.results[0].examples.at(0);
   EXPECT_TRUE(m.vlocs.test(1));
   EXPECT_EQ(m.init_new.frame.mode, kDefaultInitialMode & ~(3u << 6));
+}
+
+// ---------------------------------------------------------------------------
+// MODE at region entry (docs/reference.md "MODE at region entry")
+
+TEST(IsaDiffMode, ModeWritesBeforeTheRegionSetTheEntryMode) {
+  // No MODE write: the region starts with the entry MODE, and the contract says so.
+  CaseData plain = analyze(k_expand_masked_old, k_expand_masked_new);
+  ASSERT_EQ(plain.regions.size(), 1u);
+  EXPECT_EQ(plain.regions[0].contract.mode_old, kDefaultInitialMode);
+  EXPECT_EQ(plain.regions[0].contract.mode_new, kDefaultInitialMode);
+  EXPECT_TRUE(plain.regions[0].contract.mode_known());
+  EXPECT_FALSE(plain.regions[0].contract.to_json().has("mode_unknown_old"));
+
+  // s_setreg_imm32_b32 hwreg(HW_REG_MODE, 4, 4), 0 flushes every denormal.
+  CaseData d = analyze(k_mode_setreg_old, k_mode_setreg_new);
+  ASSERT_EQ(d.regions.size(), 1u);
+  const RegionContract &k = d.regions[0].contract;
+  const uint32_t mode = kDefaultInitialMode & ~0xf0u;
+  EXPECT_EQ(k.mode_old, mode);
+  EXPECT_EQ(k.mode_new, mode);
+  EXPECT_TRUE(k.mode_known());
+  bool named = false;
+  for (const auto &s : k.sources)
+    named |= s.what.starts_with("mode_old/mode_new = MODE at region entry") &&
+             s.what.find("s_setreg_imm32_b32") != std::string::npos;
+  EXPECT_TRUE(named);
+  // The region runs with it.
+  TestRun r = run(d, 100);
+  ASSERT_EQ(r.results[0].test_status, TestStatus::LocalMismatch);
+  const Mismatch &m = r.results[0].examples.at(0);
+  EXPECT_EQ(m.init_old.frame.mode, mode);
+  EXPECT_EQ(m.init_new.frame.mode, mode);
+
+  // s_setreg_b32 from an SGPR that is a known constant (7): bits 1:0 become 3.
+  CaseData s = analyze(k_mode_sgpr_old, k_mode_sgpr_new);
+  ASSERT_EQ(s.regions.size(), 1u);
+  EXPECT_EQ(s.regions[0].status, RegionStatus::Ready) << s.regions[0].reason;
+  EXPECT_EQ(s.regions[0].contract.mode_old, kDefaultInitialMode | 3u);
+  EXPECT_EQ(s.regions[0].contract.mode_new, kDefaultInitialMode | 3u);
+  EXPECT_TRUE(s.regions[0].contract.mode_known());
+}
+
+TEST(IsaDiffMode, UnknownModeBitsAreNotGuessed) {
+  // s_setreg_b32 from an argument SGPR: bits 1:0 are unknown, so the region is not run.
+  CaseData u = analyze(k_mode_unknown_old, k_mode_unknown_new);
+  ASSERT_EQ(u.regions.size(), 1u);
+  const RegionContract &k = u.regions[0].contract;
+  EXPECT_EQ(k.mode_unknown_old, 3u);
+  EXPECT_EQ(k.mode_unknown_new, 3u);
+  EXPECT_EQ(k.mode_old, kDefaultInitialMode);
+  EXPECT_EQ(k.to_json()["mode_unknown_old"].as_string(), "0x00000003");
+  EXPECT_EQ(u.regions[0].status, RegionStatus::Inconclusive);
+  EXPECT_TRUE(u.regions[0].reason.starts_with("INCONCLUSIVE_MODE")) << u.regions[0].reason;
+  TestRun r = run(u, 50);
+  EXPECT_EQ(r.results[0].test_status, TestStatus::Inconclusive);
+  EXPECT_NE(r.overall(), "NO_MISMATCH_FOUND");
+  std::string error;
+  auto back = RegionContract::from_json(k.to_json(), error);
+  ASSERT_TRUE(back) << error;
+  EXPECT_EQ(back->mode_unknown_old, 3u);
+  EXPECT_EQ(back->mode_unknown_new, 3u);
+
+  // Paths that disagree: only one of them sets bit 0, both leave bit 1 clear.
+  CaseData j = analyze(k_mode_join_old, k_mode_join_new);
+  ASSERT_FALSE(j.regions.empty());
+  EXPECT_EQ(j.regions.back().contract.mode_unknown_old, 1u);
+  EXPECT_EQ(j.regions.back().contract.mode_old, kDefaultInitialMode);
+  EXPECT_EQ(j.regions.back().status, RegionStatus::Inconclusive);
+
+  // After a call no MODE bit is guaranteed (AMDGPUUsage, "MODE register" on function exit).
+  CaseData c = analyze(k_mode_call_old, k_mode_call_new);
+  ASSERT_FALSE(c.regions.empty());
+  EXPECT_EQ(c.regions.back().contract.mode_unknown_old, 0xffffffffu);
+  EXPECT_EQ(c.regions.back().contract.mode_unknown_new, 0xffffffffu);
+  EXPECT_NE(c.regions.back().status, RegionStatus::Ready);
 }
 
 TEST(IsaDiffValu, RegisterCountMetadataIsInformationalOnlyWithinTheAllocation) {

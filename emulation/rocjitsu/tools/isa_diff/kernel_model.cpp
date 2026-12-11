@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstring>
 #include <deque>
+#include <iterator>
 #include <map>
 #include <unordered_map>
 
@@ -72,6 +73,35 @@ std::string pending_counter_name(unsigned c, const Target &target) {
       return "vscnt";
   }
   return std::string(amdgpu::wait_counter_name(static_cast<amdgpu::WaitCounterKind>(c)));
+}
+
+uint8_t pending_kind(std::string_view m) {
+  auto has = [&](std::string_view p) { return m.find(p) != std::string_view::npos; };
+  if (has("prefetch"))
+    return kPendingPrefetch;
+  if (const auto access = region_memory_access(m))
+    return access->atomic || (access->reads && access->writes) ? kPendingAtomic
+           : access->writes                                    ? kPendingStore
+                                                               : kPendingLoad;
+  if (has("atomic"))
+    return kPendingAtomic;
+  if (has("store") || has("write"))
+    return kPendingStore;
+  if (has("load") || has("read") || has("gather"))
+    return kPendingLoad;
+  return kPendingOther;
+}
+
+std::vector<std::string> pending_kind_names(uint8_t kinds) {
+  std::vector<std::string> out;
+  for (const auto &[bit, name] : {std::pair{kPendingLoad, "load"},
+                                  {kPendingStore, "store"},
+                                  {kPendingAtomic, "atomic"},
+                                  {kPendingPrefetch, "prefetch"},
+                                  {kPendingOther, "other"}})
+    if (kinds & bit)
+      out.emplace_back(name);
+  return out;
 }
 
 LocSet return_observable_locs(const Target &target) {
@@ -761,6 +791,14 @@ producer_counters(const Instruction &inst, rj_code_arch_t arch, std::array<bool,
   return c;
 }
 
+/// Sorted union of two issuer lists.
+void merge_issuers(std::vector<uint64_t> &into, const std::vector<uint64_t> &from) {
+  std::vector<uint64_t> r;
+  r.reserve(into.size() + from.size());
+  std::set_union(into.begin(), into.end(), from.begin(), from.end(), std::back_inserter(r));
+  into = std::move(r);
+}
+
 } // namespace
 
 PendingState pending_transfer(const InstRef &ref, PendingState s, rj_code_arch_t arch) {
@@ -781,7 +819,9 @@ PendingState pending_transfer(const InstRef &ref, PendingState s, rj_code_arch_t
       if (s.count[c] == 0) {
         s.dests[c].reset();
         s.vdests[c].reset();
+        s.kinds[c] = 0;
         s.unknown[c] = false;
+        s.issuers[c].clear();
         if (q >= 0) {
           s.ops[static_cast<size_t>(q)].clear();
           s.unordered[static_cast<size_t>(q)] = false;
@@ -794,9 +834,13 @@ PendingState pending_transfer(const InstRef &ref, PendingState s, rj_code_arch_t
         if (!s.unknown[c]) {
           s.dests[c].reset();
           s.vdests[c].reset();
-          for (const auto &[l, v] : ops) {
-            s.dests[c] |= l;
-            s.vdests[c] |= v;
+          s.kinds[c] = 0;
+          s.issuers[c].clear();
+          for (const PendingOp &op : ops) {
+            s.dests[c] |= op.dests;
+            s.vdests[c] |= op.vdests;
+            s.kinds[c] |= op.kinds;
+            merge_issuers(s.issuers[c], op.issuers);
           }
         }
       }
@@ -805,20 +849,25 @@ PendingState pending_transfer(const InstRef &ref, PendingState s, rj_code_arch_t
   }
   std::array<bool, 2> in_order{};
   const auto counters = producer_counters(inst, arch, in_order);
+  const uint8_t kind = pending_kind(ref.mnemonic);
   for (unsigned c = 0; c < PendingState::kNumCounters; ++c) {
     if (!counters[c])
       continue;
     s.count[c] = static_cast<uint8_t>(std::min<unsigned>(s.count[c] + 1u, 63u));
     s.dests[c] |= ref.fx.writes;
     s.vdests[c] |= ref.fx.vwrites;
+    s.kinds[c] |= kind;
+    merge_issuers(s.issuers[c], {ref.pc});
     if (const int q = PendingState::ordered_index(c); q >= 0) {
       const auto qi = static_cast<size_t>(q);
       s.unordered[qi] = s.unordered[qi] || !in_order[qi];
       auto &ops = s.ops[qi];
-      ops.emplace_back(ref.fx.writes, ref.fx.vwrites);
+      ops.push_back({ref.fx.writes, ref.fx.vwrites, kind, {ref.pc}});
       if (ops.size() > 63) { // saturate: fold the two oldest
-        ops[1].first |= ops[0].first;
-        ops[1].second |= ops[0].second;
+        ops[1].dests |= ops[0].dests;
+        ops[1].vdests |= ops[0].vdests;
+        ops[1].kinds |= ops[0].kinds;
+        merge_issuers(ops[1].issuers, ops[0].issuers);
         ops.erase(ops.begin());
       }
     }
@@ -836,7 +885,10 @@ PendingState pending_join(const PendingState &a, const PendingState &b) {
     r.count[c] = std::max(a.count[c], b.count[c]);
     r.dests[c] = a.dests[c] | b.dests[c];
     r.vdests[c] = a.vdests[c] | b.vdests[c];
+    r.kinds[c] = a.kinds[c] | b.kinds[c];
     r.unknown[c] = a.unknown[c] || b.unknown[c];
+    r.issuers[c] = a.issuers[c];
+    merge_issuers(r.issuers[c], b.issuers[c]);
   }
   // Align each in-order queue at its newest end and join element-wise.
   for (size_t q = 0; q < r.ops.size(); ++q) {
@@ -845,15 +897,15 @@ PendingState pending_join(const PendingState &a, const PendingState &b) {
     const size_t n = std::max(qa.size(), qb.size());
     r.ops[q].assign(n, {});
     for (size_t i = 0; i < n; ++i) {
-      auto &dst = r.ops[q][n - 1 - i];
-      if (i < qa.size()) {
-        dst.first |= qa[qa.size() - 1 - i].first;
-        dst.second |= qa[qa.size() - 1 - i].second;
-      }
-      if (i < qb.size()) {
-        dst.first |= qb[qb.size() - 1 - i].first;
-        dst.second |= qb[qb.size() - 1 - i].second;
-      }
+      PendingOp &dst = r.ops[q][n - 1 - i];
+      for (const auto *queue : {&qa, &qb})
+        if (i < queue->size()) {
+          const PendingOp &op = (*queue)[queue->size() - 1 - i];
+          dst.dests |= op.dests;
+          dst.vdests |= op.vdests;
+          dst.kinds |= op.kinds;
+          merge_issuers(dst.issuers, op.issuers);
+        }
     }
   }
   r.example_pc = a.example_pc ? a.example_pc : b.example_pc;
@@ -901,7 +953,9 @@ void KernelModel::compute_pending() {
         t.count[c] = 63;
         t.dests[c] = all_locs();
         t.vdests[c].set();
+        t.kinds[c] = kPendingAllKinds;
         t.unknown[c] = true;
+        t.issuers[c] = {PendingState::kUnknownIssuer};
       }
     }
     for (size_t i = blocks_[b].first; i < blocks_[b].end; ++i) {

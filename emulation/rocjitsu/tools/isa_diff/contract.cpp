@@ -209,6 +209,10 @@ Json RegionContract::to_json() const {
     j.set("downstream_memory_reads", true);
   j.set("mode_old", hex32(mode_old));
   j.set("mode_new", hex32(mode_new));
+  if (!mode_known()) {
+    j.set("mode_unknown_old", hex32(mode_unknown_old));
+    j.set("mode_unknown_new", hex32(mode_unknown_new));
+  }
   Json cs = Json::array();
   for (const auto &c : constraints) {
     Json cj = Json::object();
@@ -233,6 +237,40 @@ Json RegionContract::to_json() const {
   if (!exit_map.empty())
     j.set("exit_map", format_register_map(exit_map));
   j.set("pending_effects", pending_effects);
+  if (!pending_old.empty() || !pending_new.empty()) {
+    auto side = [](const std::vector<PendingCounter> &list) {
+      Json a = Json::array();
+      for (const PendingCounter &p : list) {
+        Json pj = Json::object();
+        pj.set("counter", p.counter);
+        pj.set("count", static_cast<uint64_t>(p.count));
+        Json kinds = Json::array();
+        for (const auto &k : p.kinds)
+          kinds.push(k);
+        pj.set("kinds", std::move(kinds));
+        pj.set("dests", format_locs(p.dests));
+        pj.set("vgpr_dests", format_vgprs(p.vdests));
+        pj.set("unknown_effects", p.unknown);
+        pj.set("ops_complete", p.ops_complete);
+        Json ops = Json::array();
+        for (const PendingIssue &op : p.ops) {
+          Json oj = Json::object();
+          oj.set("pc", hex64(op.pc));
+          oj.set("asm", op.text);
+          oj.set("kind", op.kind);
+          oj.set("dests", format_locs(op.dests));
+          oj.set("vgpr_dests", format_vgprs(op.vdests));
+          oj.set("unknown_effects", op.unknown);
+          ops.push(std::move(oj));
+        }
+        pj.set("ops", std::move(ops));
+        a.push(std::move(pj));
+      }
+      return a;
+    };
+    j.set("pending_old", side(pending_old));
+    j.set("pending_new", side(pending_new));
+  }
   if (!memory_dead_at_exit.empty())
     j.set("memory_dead_at_exit", memory_dead_at_exit);
   j.set("composition", composition);
@@ -385,15 +423,18 @@ std::optional<RegionContract> RegionContract::from_json(const Json &j, std::stri
     }
     *out = *parsed;
   }
-  for (const char *key : {"mode_old", "mode_new"}) {
+  for (const auto &[key, out] : {std::pair{"mode_old", &c.mode_old},
+                                 {"mode_new", &c.mode_new},
+                                 {"mode_unknown_old", &c.mode_unknown_old},
+                                 {"mode_unknown_new", &c.mode_unknown_new}}) {
     if (!j.has(key))
       continue;
     auto v = json_u64(j[key]);
-    if (!v) {
+    if (!v || *v > 0xffffffffu) {
       error = std::string("bad ") + key;
       return std::nullopt;
     }
-    (std::string_view(key) == "mode_old" ? c.mode_old : c.mode_new) = static_cast<uint32_t>(*v);
+    *out = static_cast<uint32_t>(*v);
   }
   if ((c.entry_equal & c.canary).any()) {
     error = "a location is both entry_equal and canary";
@@ -447,6 +488,45 @@ std::optional<RegionContract> RegionContract::from_json(const Json &j, std::stri
     (std::string_view(key) == "entry_map" ? c.entry_map : c.exit_map) = std::move(*m);
   }
   c.pending_effects = j.has("pending_effects") ? j["pending_effects"].as_string() : "NONE";
+  for (const auto &[key, out] :
+       {std::pair{"pending_old", &c.pending_old}, {"pending_new", &c.pending_new}}) {
+    for (const Json &pj : j[key].items()) {
+      PendingCounter p;
+      p.counter = pj["counter"].as_string();
+      const auto n = json_u64(pj["count"]);
+      const auto d = parse_locs(pj["dests"].as_string());
+      const auto vd = parse_vgprs(pj["vgpr_dests"].as_string());
+      if (p.counter.empty() || !n || *n > 63 || !d || !vd) {
+        error = std::string("bad ") + key + " entry";
+        return std::nullopt;
+      }
+      p.count = static_cast<unsigned>(*n);
+      for (const Json &k : pj["kinds"].items())
+        p.kinds.push_back(k.as_string());
+      p.dests = *d;
+      p.vdests = *vd;
+      p.unknown = pj["unknown_effects"].as_bool();
+      p.ops_complete = !pj.has("ops_complete") || pj["ops_complete"].as_bool();
+      for (const Json &oj : pj["ops"].items()) {
+        PendingIssue op;
+        const auto pc = json_u64(oj["pc"]);
+        const auto od = parse_locs(oj["dests"].as_string());
+        const auto ovd = parse_vgprs(oj["vgpr_dests"].as_string());
+        if (!pc || !od || !ovd) {
+          error = std::string("bad ") + key + " op";
+          return std::nullopt;
+        }
+        op.pc = *pc;
+        op.text = oj["asm"].as_string();
+        op.kind = oj["kind"].as_string();
+        op.dests = *od;
+        op.vdests = *ovd;
+        op.unknown = oj["unknown_effects"].as_bool();
+        p.ops.push_back(std::move(op));
+      }
+      out->push_back(std::move(p));
+    }
+  }
   c.memory_dead_at_exit = j["memory_dead_at_exit"].as_string();
   c.composition = j.has("composition") ? j["composition"].as_string() : "NOT_CHECKED";
   auto status = parse_contract_status(j["status"].as_string());

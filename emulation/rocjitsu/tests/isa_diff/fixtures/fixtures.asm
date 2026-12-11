@@ -613,3 +613,72 @@ s_waitcnt vmcnt(0)
 v_add_u32_e32 v6, v2, v1
 global_store_dword v0, v6, s[0:1]
 s_endpgm
+
+# MODE at region entry: writers in the common prefix.
+=== mode_setreg_old
+s_setreg_imm32_b32 hwreg(HW_REG_MODE, 4, 4), 0
+s_lshl_b32 s4, s2, 1
+s_store_dword s4, s[0:1], 0x0
+s_endpgm
+
+=== mode_setreg_new
+s_setreg_imm32_b32 hwreg(HW_REG_MODE, 4, 4), 0
+s_lshl_b32 s4, s2, 2
+s_store_dword s4, s[0:1], 0x0
+s_endpgm
+
+=== mode_sgpr_old
+s_mov_b32 s8, 0x7
+s_setreg_b32 hwreg(HW_REG_MODE, 0, 2), s8
+s_lshl_b32 s4, s2, 1
+s_store_dword s4, s[0:1], 0x0
+s_endpgm
+
+=== mode_sgpr_new
+s_mov_b32 s8, 0x7
+s_setreg_b32 hwreg(HW_REG_MODE, 0, 2), s8
+s_lshl_b32 s4, s2, 2
+s_store_dword s4, s[0:1], 0x0
+s_endpgm
+
+=== mode_unknown_old
+s_setreg_b32 hwreg(HW_REG_MODE, 0, 2), s8
+s_lshl_b32 s4, s2, 1
+s_store_dword s4, s[0:1], 0x0
+s_endpgm
+
+=== mode_unknown_new
+s_setreg_b32 hwreg(HW_REG_MODE, 0, 2), s8
+s_lshl_b32 s4, s2, 2
+s_store_dword s4, s[0:1], 0x0
+s_endpgm
+
+=== mode_join_old
+s_cmp_eq_u32 s3, 0
+s_cbranch_scc1 BB0
+s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 2), 1
+BB0:
+s_lshl_b32 s4, s2, 1
+s_store_dword s4, s[0:1], 0x0
+s_endpgm
+
+=== mode_join_new
+s_cmp_eq_u32 s3, 0
+s_cbranch_scc1 BB0
+s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 2), 1
+BB0:
+s_lshl_b32 s4, s2, 2
+s_store_dword s4, s[0:1], 0x0
+s_endpgm
+
+=== mode_call_old
+s_swappc_b64 s[30:31], s[8:9]
+s_lshl_b32 s4, s2, 1
+s_store_dword s4, s[0:1], 0x0
+s_endpgm
+
+=== mode_call_new
+s_swappc_b64 s[30:31], s[8:9]
+s_lshl_b32 s4, s2, 2
+s_store_dword s4, s[0:1], 0x0
+s_endpgm

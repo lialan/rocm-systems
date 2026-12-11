@@ -62,6 +62,35 @@ struct Assumption {
   std::string source;
 };
 
+/// One instruction whose operation may still be in flight at the region entry.
+struct PendingIssue {
+  uint64_t pc = 0;
+  std::string text;     ///< Disassembly (informational).
+  std::string kind;     ///< "load", "store", "atomic", "prefetch" or "other".
+  LocSet dests;         ///< Scalar locations it writes.
+  VSet vdests;          ///< VGPRs (and AGPRs) it writes.
+  bool unknown = false; ///< Its effects are not fully known: dests may be incomplete.
+  bool operator==(const PendingIssue &) const = default;
+};
+
+/// Memory operations of one wait counter still in flight at the region entry on one side
+/// (RegionContract::pending_old/pending_new).
+struct PendingCounter {
+  std::string counter; ///< "vmcnt", "lgkmcnt", "vscnt", "loadcnt", "dscnt", "kmcnt", ...
+  unsigned count = 0;  ///< Upper bound of outstanding operations (saturates at 63).
+  /// What they do, in this order: "load", "store", "atomic", "prefetch", "other".
+  std::vector<std::string> kinds;
+  LocSet dests;         ///< Scalar locations they will write.
+  VSet vdests;          ///< VGPRs (and AGPRs) they will write.
+  bool unknown = false; ///< One has effects the model cannot name: dests may be incomplete.
+  /// Every instruction whose operation may be one of them, by PC; at most `count` of them
+  /// are in flight at once. ops_complete is false when some are not known (code reached
+  /// through a branch the CFG could not resolve).
+  std::vector<PendingIssue> ops;
+  bool ops_complete = true;
+  bool operator==(const PendingCounter &) const = default;
+};
+
 struct RegionContract {
   std::string target = "gfx950";
   std::string wave = "wave64";
@@ -125,9 +154,16 @@ struct RegionContract {
   VSet vwrites_old, vwrites_new; ///< Effect model for VGPRs.
   VSet vrange;                   ///< v0..v{vgpr_count-1} (planner only; not serialised).
   VSet vwide_reads;              ///< First register of 64-bit VGPR sources.
-  /// MODE at the region entry on each side (FP rounding/denormals, DX10_CLAMP, IEEE),
-  /// from each kernel's descriptor. VALU float results depend on it.
+  /// MODE at the region entry on each side (FP rounding/denormals, DX10_CLAMP, IEEE, the
+  /// GFX12.5 VGPR MSBs): the MODE at dispatch (descriptor) or call (function mode), folded
+  /// through the MODE writes on every path to the region (docs/reference.md "MODE at the
+  /// region entry"). VALU float results depend on it.
   uint32_t mode_old = kDefaultInitialMode, mode_new = kDefaultInitialMode;
+  /// Bits of mode_old/mode_new the fold could not determine (a write of an unknown value,
+  /// paths that disagree, a call, unresolved control flow); 0 when the MODE is known. Such
+  /// bits are 0 in mode_old/mode_new. A region with an unknown MODE is not run.
+  uint32_t mode_unknown_old = 0, mode_unknown_new = 0;
+  [[nodiscard]] bool mode_known() const { return mode_unknown_old == 0 && mode_unknown_new == 0; }
   /// Memory (handoff P2 item, global and scalar): the region loads (memory is an input,
   /// equal on both sides) and/or stores (the bytes either side stores are compared).
   bool memory_reads = false, memory_writes = false;
@@ -157,6 +193,9 @@ struct RegionContract {
   /// "UNKNOWN" (an outstanding op has unknown effects). CONFLICT and UNKNOWN leave the
   /// context unresolved: the isolated run starts with every input ready, real hardware may not.
   std::string pending_effects = "NONE";
+  /// What is in flight at the cutpoint on each side, per wait counter (empty: nothing).
+  /// Both are empty exactly when pending_effects is "NONE".
+  std::vector<PendingCounter> pending_old, pending_new;
   /// Stored bytes that are dead at the exit and not compared: "" (none), "frame" (what the
   /// region stored into the stack frame through the stack or frame pointer, without a
   /// VGPR address: at a callable function's return, or when nothing outside the region

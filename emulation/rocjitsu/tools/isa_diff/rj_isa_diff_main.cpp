@@ -550,9 +550,15 @@ int cmd_test(int argc, char **argv) {
     return kExitError;
   }
   std::vector<RegionResult> results;
-  Json report = test_case(*data, opt, a.get("--region"), &results);
+  CaseData updated;
+  Json report = test_case(*data, opt, a.get("--region"), &results, &updated);
   if (!write_text_file(dir + "/results.json", report.dump())) {
     std::cerr << "cannot write results.json\n";
+    return kExitError;
+  }
+  // Widened regions (the variants that resolve a local mismatch) become regions of the case.
+  if (updated.to_json().dump() != data->to_json().dump() && !write_case_dir(dir, updated, error)) {
+    std::cerr << error << "\n";
     return kExitError;
   }
   for (const auto &r : results) {
@@ -603,6 +609,8 @@ int cmd_test(int argc, char **argv) {
                   << contract_status_name(r.resolved_contract) << ")";
       std::cout << ", " << r.expansion_tried.size() << " variant(s) tried\n";
     }
+    if (!r.widens.empty())
+      std::cout << "  widened region of " << r.widens << ", written to case.json\n";
   }
   for (const Json &d : report["diagnostics"].items())
     std::cout << "diagnostic " << d["region"].as_string() << " (for " << d["parent"].as_string()

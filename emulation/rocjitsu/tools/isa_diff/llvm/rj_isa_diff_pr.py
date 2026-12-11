@@ -1636,6 +1636,8 @@ def run_job_in(job, d, tool, llvm_bin, cases, seed, strict_nan, triage):
             r["expansion"] = g["expansion"].get("resolution", "")
             if g["expansion"].get("resolved_by"):
                 r["resolved_by"] = g["expansion"]["resolved_by"]
+        if g.get("widens"):
+            r["widens"] = g["widens"]
         if g.get("reason"):
             r["reason"] = g["reason"][:300]
         counts = g.get("counts", {})
@@ -1845,6 +1847,7 @@ def report(out, meta, rows, skipped, stats):
             + ")"
             + (f" -> {g['resolved_by']} passes" if g.get("resolved_by") else "")
             for g in r.get("regions", [])
+            if not g.get("widens")  # shown as the "-> ... passes" of the region it widens
         )
         tgt = (
             r["target"]

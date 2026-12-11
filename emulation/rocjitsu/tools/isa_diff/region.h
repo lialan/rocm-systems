@@ -53,6 +53,13 @@ struct RegionPair {
   std::string parent;
   uint32_t context_before = 0;
   uint32_t context_after = 0;
+  /// Widened regions (docs/reference.md "Widened regions"): `test` copies the expansion
+  /// variant that resolves a base region's local mismatch into case.json's regions, right
+  /// after that region. `widens` names the base region, `widening` records the verdicts
+  /// (the base region's and this one's), and the base region's `widened_by` names it.
+  std::string widens;
+  std::string widened_by;
+  Json widening;
 
   [[nodiscard]] Json to_json() const;
   static std::optional<RegionPair> from_json(const Json &j, std::string &error);

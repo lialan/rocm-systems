@@ -8,6 +8,9 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <map>
+#include <optional>
+#include <set>
 
 namespace rocjitsu::isa_diff {
 namespace {
@@ -417,7 +420,7 @@ Aggregate aggregate_results(const CaseData &data, const std::vector<RegionResult
 }
 
 Json test_case(const CaseData &data, const TestOptions &options, const std::string &region_filter,
-               std::vector<RegionResult> *results_out) {
+               std::vector<RegionResult> *results_out, CaseData *case_out) {
   std::vector<RegionResult> results;
   // Counterexample bundles carry the artifacts and their provenance (handoff 10).
   TestOptions with_info = options;
@@ -427,25 +430,11 @@ Json test_case(const CaseData &data, const TestOptions &options, const std::stri
     with_info.artifact_info.set("provenance", data.provenance);
   const TestOptions &topt = with_info;
   uint64_t cache_hits = 0, cache_misses = 0;
-  for (const auto &region : data.regions) {
-    if (!region_filter.empty() && region.id != region_filter)
-      continue;
-    std::string cache_key;
-    if (!topt.cache_dir.empty()) {
-      cache_key = result_cache_key(region, data.variants, topt, "baseline-v1");
-      if (auto cached = load_cached_result(topt.cache_dir, cache_key)) {
-        ++cache_hits;
-        results.push_back(std::move(*cached));
-        continue;
-      }
-      ++cache_misses;
-    }
-    BaselinePolicy policy(topt.seed);
-    RegionResult r = test_region(region, topt, policy);
-    // Handoff 3.3/13: with constraints derived from the common prefix, also report the
-    // unrestricted verdict so that a constraint-dependent rewrite is visible as such. Only
-    // a constrained pass can depend on them; the unrestricted run stops at its first
-    // mismatch.
+  // Handoff 3.3/13: with constraints derived from the common prefix, also report the
+  // unrestricted verdict so that a constraint-dependent rewrite is visible as such. Only
+  // a constrained pass can depend on them; the unrestricted run stops at its first
+  // mismatch.
+  auto add_unrestricted = [&](const RegionPair &region, RegionResult &r) {
     const bool derived = std::ranges::any_of(region.contract.constraints, [](const Constraint &c) {
       return c.source == "common_prefix_analysis";
     });
@@ -475,46 +464,138 @@ Json test_case(const CaseData &data, const TestOptions &options, const std::stri
                     "constrained result above is the verdict");
       r.unrestricted = std::move(u);
     }
-    if (r.test_status == TestStatus::LocalMismatch) {
-      // Handoff 5.2: a local mismatch may be compensated by common code around the
-      // change. Try the precomputed larger regions, smallest first. A variant resolves only
-      // by passing, so one mismatch ends it (no reduction: it is not the verdict).
-      TestOptions vopt = topt;
-      vopt.max_counterexamples = std::min<size_t>(topt.max_counterexamples, 1);
-      vopt.stop_at_first_mismatch = true;
-      vopt.reduce = false;
-      bool tried = false;
-      for (const auto &variant : data.variants) {
-        if (variant.parent != region.id || variant.status != RegionStatus::Ready)
-          continue;
-        tried = true;
-        BaselinePolicy vpolicy(options.seed);
-        const RegionResult vr = test_region(variant, vopt, vpolicy);
-        Json t = Json::object();
-        t.set("variant", variant.id);
-        t.set("context_before", variant.context_before);
-        t.set("context_after", variant.context_after);
-        t.set("test_status", test_status_name(vr.test_status));
-        t.set("contract_status", contract_status_name(vr.contract_status));
-        t.set("valid_pairs", vr.valid_pairs);
-        t.set("mismatches", vr.mismatches);
-        if (!vr.examples.empty())
-          t.set("first_mismatch", vr.examples.front().detail);
-        r.expansion_tried.push(std::move(t));
-        if (vr.test_status == TestStatus::NoMismatchFound) {
-          r.resolved_by = variant.id;
-          r.resolved_contract = vr.contract_status;
-          r.resolved_coverage = vr.coverage_scope;
-          break;
-        }
-      }
-      r.resolution = !r.resolved_by.empty() ? "RESOLVED_BY_CONTEXT"
-                     : tried                ? "PERSISTS_WITH_CONTEXT"
-                                            : "NO_EXPANSION_AVAILABLE";
+  };
+  // Widened regions (docs/reference.md "Widened regions"): the expansion variant that
+  // resolves a base region, by base region id, with its result.
+  std::map<std::string, std::pair<RegionPair, RegionResult>> widened;
+  std::set<std::string> tested;
+  for (const auto &region : data.regions) {
+    // A widened region from an earlier run is derived again from its variant below.
+    if (!region.widens.empty() && region_filter != region.id)
+      continue;
+    if (!region_filter.empty() && region.id != region_filter)
+      continue;
+    tested.insert(region.id);
+    std::string cache_key;
+    std::optional<RegionResult> cached;
+    if (!topt.cache_dir.empty()) {
+      cache_key = result_cache_key(region, data.variants, topt, "baseline-v1");
+      cached = load_cached_result(topt.cache_dir, cache_key);
+      ++(cached ? cache_hits : cache_misses);
     }
-    if (!cache_key.empty())
-      (void)store_cached_result(topt.cache_dir, cache_key, r);
-    results.push_back(std::move(r));
+    const RegionPair *passing = nullptr; // the variant that resolves a local mismatch
+    std::optional<RegionResult> passing_result;
+    auto variant_named = [&](const std::string &id) -> const RegionPair * {
+      for (const auto &v : data.variants)
+        if (v.id == id && v.parent == region.id)
+          return &v;
+      return nullptr;
+    };
+    if (cached) {
+      if (region.widens.empty() && !cached->resolved_by.empty())
+        passing = variant_named(cached->resolved_by);
+      results.push_back(std::move(*cached));
+    } else {
+      BaselinePolicy policy(topt.seed);
+      RegionResult r = test_region(region, topt, policy);
+      add_unrestricted(region, r);
+      if (r.test_status == TestStatus::LocalMismatch && region.widens.empty()) {
+        // Handoff 5.2: a local mismatch may be compensated by common code around the
+        // change. Try the precomputed larger regions, smallest first. A variant resolves only
+        // by passing, so one mismatch ends it (no reduction: it is not the verdict).
+        TestOptions vopt = topt;
+        vopt.max_counterexamples = std::min<size_t>(topt.max_counterexamples, 1);
+        vopt.stop_at_first_mismatch = true;
+        vopt.reduce = false;
+        bool tried = false;
+        for (const auto &variant : data.variants) {
+          if (variant.parent != region.id || variant.status != RegionStatus::Ready)
+            continue;
+          tried = true;
+          BaselinePolicy vpolicy(options.seed);
+          const RegionResult vr = test_region(variant, vopt, vpolicy);
+          Json t = Json::object();
+          t.set("variant", variant.id);
+          t.set("context_before", variant.context_before);
+          t.set("context_after", variant.context_after);
+          t.set("test_status", test_status_name(vr.test_status));
+          t.set("contract_status", contract_status_name(vr.contract_status));
+          t.set("valid_pairs", vr.valid_pairs);
+          t.set("mismatches", vr.mismatches);
+          if (!vr.examples.empty())
+            t.set("first_mismatch", vr.examples.front().detail);
+          r.expansion_tried.push(std::move(t));
+          if (vr.test_status == TestStatus::NoMismatchFound) {
+            r.resolved_by = variant.id;
+            r.resolved_contract = vr.contract_status;
+            r.resolved_coverage = vr.coverage_scope;
+            passing = &variant;
+            passing_result = vr;
+            break;
+          }
+        }
+        r.resolution = !r.resolved_by.empty() ? "RESOLVED_BY_CONTEXT"
+                       : tried                ? "PERSISTS_WITH_CONTEXT"
+                                              : "NO_EXPANSION_AVAILABLE";
+      }
+      r.widens = region.widens; // a widened region tested on its own (--region)
+      if (!cache_key.empty())
+        (void)store_cached_result(topt.cache_dir, cache_key, r);
+      results.push_back(std::move(r));
+    }
+    if (!passing)
+      continue;
+    // The variant is tested like the base region: a pass with the same seed and budget
+    // (the variant run above stops only at a mismatch, so its pass is that result).
+    const RegionResult &narrow = results.back();
+    RegionPair w = *passing;
+    w.widens = region.id;
+    RegionResult wr;
+    if (passing_result) {
+      wr = *passing_result;
+    } else {
+      BaselinePolicy wpolicy(topt.seed);
+      wr = test_region(w, topt, wpolicy);
+    }
+    add_unrestricted(w, wr);
+    wr.widens = region.id;
+    Json v = Json::object();
+    v.set("region_test_status", test_status_name(narrow.test_status));
+    if (!narrow.examples.empty())
+      v.set("region_first_mismatch", narrow.examples.front().detail);
+    v.set("test_status", test_status_name(wr.test_status));
+    v.set("contract_status", contract_status_name(wr.contract_status));
+    v.set("coverage_scope", coverage_scope_name(wr.coverage_scope));
+    v.set("valid_pairs", wr.valid_pairs);
+    v.set("seed", topt.seed);
+    v.set("cases", topt.cases);
+    v.set("choice", "the first expansion variant of " + region.id +
+                        " with no mismatch, in the order they are tried: fewest common "
+                        "instructions added (context_before + context_after), then fewest "
+                        "added before");
+    w.widening = std::move(v);
+    widened.emplace(region.id, std::pair{std::move(w), wr});
+    results.push_back(std::move(wr));
+  }
+  // The case with this run's widened regions: each right after the region it widens, which
+  // names it in widened_by. Regions this run did not test keep theirs.
+  if (case_out) {
+    *case_out = data;
+    case_out->regions.clear();
+    for (const auto &region : data.regions) {
+      if (!region.widens.empty()) {
+        if (!tested.contains(region.widens))
+          case_out->regions.push_back(region);
+        continue;
+      }
+      RegionPair copy = region;
+      const auto it = widened.find(region.id);
+      if (tested.contains(region.id))
+        copy.widened_by = it == widened.end() ? std::string() : it->second.first.id;
+      case_out->regions.push_back(std::move(copy));
+      if (it != widened.end())
+        case_out->regions.push_back(it->second.first);
+    }
   }
   // A local mismatch that changed code downstream may compensate is a witness, not a
   // verdict (handoff 5.2/13): every mismatching location is read by that code.

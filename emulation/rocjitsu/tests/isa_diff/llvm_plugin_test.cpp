@@ -586,7 +586,8 @@ struct PairOptions {
   std::vector<uint32_t> return_masks;
   bool strict_nan = false;
   uint32_t poison_filter = 0;
-  std::string calling_convention; ///< Empty: the loader's ("c").
+  std::string calling_convention;        ///< Empty: the loader's ("c").
+  std::optional<uint32_t> function_mode; ///< Unset: the target's default function mode.
 };
 
 std::string verdict_of(const std::string &dir, const std::string &fn, const std::string &old_s,
@@ -648,7 +649,7 @@ std::optional<CaseData> case_of(const std::string &dir, const std::string &fn,
     if (o.wave_size)
       if (auto w = with_wave_size(a[side].target, o.wave_size))
         a[side].target = *w;
-    a[side].function_mode = default_function_mode(a[side].target);
+    a[side].function_mode = o.function_mode.value_or(default_function_mode(a[side].target));
     a[side].return_vgprs = o.return_vgprs;
     a[side].return_masks = o.return_masks;
     if (o.entry_vgprs != -2)
@@ -1112,6 +1113,43 @@ TEST(IsaDiffTargets, SaluFloatAndModeWithoutIeeeOnGfx12) {
   EXPECT_EQ(verdict_of(dir, "f", body("s_mul_f32 s6, s2, s3"), body("s_add_f32 s6, s2, s3"), o),
             "LOCAL_MISMATCH/ESTABLISHED");
   EXPECT_EQ(default_function_mode(*target_by_name("gfx1200")) & ((1u << 8) | (1u << 9)), 0u);
+  std::filesystem::remove_all(dir);
+}
+
+TEST(IsaDiffTargets, ModeAtRegionEntryOnGfx1250) {
+  const std::string dir = temp_dir("gfx1250mode");
+  PairOptions o;
+  o.mcpu = "gfx1250";
+  o.entry_sgprs = 8;
+  auto pair = [&](const std::vector<std::string> &prefix) {
+    std::vector<std::string> old_body = prefix, new_body = prefix;
+    old_body.insert(old_body.end(), {"s_mul_i32 s4, s2, 2", "v_mov_b32_e32 v0, s4"});
+    new_body.insert(new_body.end(), {"s_mul_i32 s4, 2, s2", "v_mov_b32_e32 v0, s4"});
+    auto data =
+        case_of(dir, "f", target_fn("gfx1250", old_body), target_fn("gfx1250", new_body), o);
+    EXPECT_TRUE(data && data->regions.size() == 1u);
+    return data && !data->regions.empty() ? data->regions[0].contract : RegionContract{};
+  };
+  // No MODE write: the region starts with --function-mode.
+  o.function_mode = 0xf3u;
+  RegionContract k = pair({});
+  EXPECT_EQ(k.mode_old, 0xf3u);
+  EXPECT_EQ(k.mode_new, 0xf3u);
+  EXPECT_TRUE(k.mode_known());
+  o.function_mode.reset();
+  // The GlobalISel prologue of #251310's kernels: MODE bit 25 set before the body. A
+  // setreg of MODE also writes bits 19:12 from its unshifted source (0 here).
+  k = pair({"s_setreg_imm32_b32 hwreg(HW_REG_WAVE_MODE, 25, 1), 1"});
+  EXPECT_EQ(k.mode_old, 0x020000f0u);
+  EXPECT_EQ(k.mode_new, 0x020000f0u);
+  EXPECT_TRUE(k.mode_known());
+  // s_round_mode writes bits 3:0, s_denorm_mode bits 7:4.
+  k = pair({"s_round_mode 0x3", "s_denorm_mode 0x0"});
+  EXPECT_EQ(k.mode_old, 0x3u);
+  EXPECT_TRUE(k.mode_known());
+  // s_setreg_b32 from a known SGPR: bits 19:12 of the unshifted source go to 19:12 too.
+  k = pair({"s_mov_b32 s8, 0x3001", "s_setreg_b32 hwreg(HW_REG_WAVE_MODE, 0, 2), s8"});
+  EXPECT_EQ(k.mode_old, 0x30f1u);
   std::filesystem::remove_all(dir);
 }
 

@@ -28,6 +28,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace rocjitsu {
@@ -61,6 +62,29 @@ struct InstRef {
   std::string asm_text; ///< The block's text (pseudo-instructions only).
 };
 
+/// What an outstanding memory operation does (bits of PendingState::kinds).
+enum PendingKind : uint8_t {
+  kPendingLoad = 1,
+  kPendingStore = 2,
+  kPendingAtomic = 4,
+  kPendingPrefetch = 8,
+  kPendingOther = 16, ///< Counted, but no memory access of the above kinds (s_sendmsg, ...).
+  kPendingAllKinds = 31,
+};
+/// The kind of a counted operation, from its mnemonic.
+[[nodiscard]] uint8_t pending_kind(std::string_view mnemonic);
+/// "load", "store", "atomic", "prefetch", "other" for the bits of @p kinds, in that order.
+[[nodiscard]] std::vector<std::string> pending_kind_names(uint8_t kinds);
+
+/// One outstanding operation of an in-order counter.
+struct PendingOp {
+  LocSet dests;
+  VSet vdests;
+  uint8_t kinds = 0;
+  std::vector<uint64_t> issuers; ///< PCs it may have been issued at (sorted; joins merge).
+  bool operator==(const PendingOp &) const = default;
+};
+
 /// Memory operations that may still be outstanding at a program point, per wait-counter
 /// domain of RocJITsu's WaitCounterPolicy (Load = vmcnt/loadcnt, Store = vscnt/storecnt,
 /// Ds = lgkmcnt/dscnt, Km = kmcnt, Exp, Sample, ...), so every generation's counters and
@@ -72,19 +96,24 @@ struct PendingState {
   std::array<uint8_t, kNumCounters> count{};   ///< Upper bound of outstanding ops (saturating).
   std::array<LocSet, kNumCounters> dests;      ///< Tracked locations outstanding ops will write.
   std::array<VSet, kNumCounters> vdests;       ///< VGPRs outstanding ops will write.
+  std::array<uint8_t, kNumCounters> kinds{};   ///< PendingKind bits of outstanding ops.
   /// Counters whose operations return in issue order: Load (vmcnt/loadcnt, vector memory)
-  /// and Ds (lgkmcnt/dscnt, LDS). Per counter, the destinations of each outstanding
-  /// operation, oldest first, so a wait for N retires all but the newest N; dests/vdests
-  /// of the counter are their union.
+  /// and Ds (lgkmcnt/dscnt, LDS). Per counter, each outstanding operation, oldest first,
+  /// so a wait for N retires all but the newest N; dests/vdests/kinds of the counter are
+  /// their union.
   static constexpr std::array<unsigned, 2> kOrdered = {kLoad, kDs};
-  std::array<std::vector<std::pair<LocSet, VSet>>, 2> ops;
+  std::array<std::vector<PendingOp>, 2> ops;
   /// An operation outside the counter's in-order class is outstanding (e.g. a scalar load
   /// on lgkmcnt): only a wait for 0 retires that counter's destinations.
   std::array<bool, 2> unordered{};
   /// Index of counter @p c in kOrdered, or -1.
   [[nodiscard]] static int ordered_index(unsigned c) { return c == kLoad ? 0 : c == kDs ? 1 : -1; }
   std::array<bool, kNumCounters> unknown{}; ///< An outstanding op has unknown effects.
-  uint64_t example_pc = 0;                  ///< One outstanding producer (for messages).
+  /// Per counter, the PCs of every operation that may still be outstanding (sorted), with
+  /// kUnknownIssuer when some are not known (reached through an unresolved edge).
+  std::array<std::vector<uint64_t>, kNumCounters> issuers;
+  static constexpr uint64_t kUnknownIssuer = ~uint64_t{0};
+  uint64_t example_pc = 0; ///< One outstanding producer (for messages).
 
   [[nodiscard]] bool any() const {
     for (uint8_t c : count)

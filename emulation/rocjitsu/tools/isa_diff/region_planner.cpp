@@ -4,6 +4,7 @@
 #include "region_planner.h"
 
 #include "rocjitsu/isa/instruction.h"
+#include "rocjitsu/isa/target_registry.h"
 
 #include <algorithm>
 #include <array>
@@ -231,6 +232,37 @@ void check_pending(const KernelModel &om, const KernelModel &nm, const Candidate
   }
   const std::string state = describe_pending("old", po, om.artifact().target) + "; " +
                             describe_pending("new", pn, nm.artifact().target);
+  auto counters = [](const PendingState &p, const KernelModel &m) {
+    std::vector<PendingCounter> out;
+    for (unsigned c = 0; c < PendingState::kNumCounters; ++c) {
+      if (!p.count[c])
+        continue;
+      PendingCounter pc{pending_counter_name(c, m.artifact().target),
+                        p.count[c],
+                        pending_kind_names(p.kinds[c]),
+                        p.dests[c],
+                        p.vdests[c],
+                        p.unknown[c],
+                        {},
+                        true};
+      for (uint64_t at : p.issuers[c]) {
+        const auto &insts = m.insts();
+        const auto it =
+            std::find_if(insts.begin(), insts.end(), [at](const InstRef &r) { return r.pc == at; });
+        if (at == PendingState::kUnknownIssuer || it == insts.end()) {
+          pc.ops_complete = false;
+          continue;
+        }
+        const auto kinds = pending_kind_names(pending_kind(it->mnemonic));
+        pc.ops.push_back({at, it->text, kinds.empty() ? "other" : kinds.front(), it->fx.writes,
+                          it->fx.vwrites, it->fx.unknown_effect});
+      }
+      out.push_back(std::move(pc));
+    }
+    return out;
+  };
+  k.pending_old = counters(po, om);
+  k.pending_new = counters(pn, nm);
   if (po.any_unknown() || pn.any_unknown()) {
     k.pending_effects = "UNKNOWN";
     k.sources.push_back({"context unresolved: a memory operation with unknown effects may be "
@@ -275,6 +307,20 @@ bool is_kernel(const KernelModel &om, const KernelModel &nm) {
   return a.calling_convention != "shader" && !om.insts().empty() && !nm.insts().empty() &&
          om.insts().back().mnemonic == "s_endpgm" && nm.insts().back().mnemonic == "s_endpgm";
 }
+
+/// MODE before every instruction of one side (analyse_mode, below).
+struct ModeFacts;
+
+/// MODE at a region's entry on one side: the known bits' values, the unknown bits, and
+/// how they came about (for the contract's sources).
+struct EntryMode {
+  uint32_t value = 0, unknown = 0;
+  std::string how;
+};
+
+/// MODE before instruction @p anchor of @p m; with null @p facts, the MODE at the function
+/// entry (dispatch or call), for regions that start there.
+EntryMode entry_mode(const KernelModel &m, size_t anchor, const ModeFacts *facts);
 
 /// A callable function of the C or gfx convention (not a kernel listed without its
 /// descriptor): it must return the lanes inactive at the call site of every VGPR.
@@ -343,8 +389,9 @@ std::optional<std::string> region_flow(const KernelModel &m, size_t b, size_t e,
   return std::nullopt;
 }
 
-RegionPair build_region(const KernelModel &om, const KernelModel &nm, const Candidate &c,
-                        const PlanOptions &options, const std::string &id,
+RegionPair build_region(const KernelModel &om, const KernelModel &nm, const ModeFacts *mo,
+                        const ModeFacts *mn, const Candidate &c, const PlanOptions &options,
+                        const std::string &id,
                         const std::vector<std::pair<unsigned, unsigned>> &entry_map = {},
                         const std::vector<std::pair<unsigned, unsigned>> &exit_map = {},
                         const DiffResult *diff = nullptr) {
@@ -878,11 +925,24 @@ RegionPair build_region(const KernelModel &om, const KernelModel &nm, const Cand
                                "); old's outputs that depend on them are don't care",
                            "KernelModel forward may-written VSet analysis (lane writes)"});
   }
-  k.mode_old = initial_mode(om.artifact());
-  k.mode_new = initial_mode(nm.artifact());
-  k.sources.push_back({"mode_old/mode_new = MODE at dispatch from each kernel descriptor's "
-                       "compute_pgm_rsrc1 (assembler defaults without a descriptor)",
-                       "kernel descriptor"});
+  // MODE at the region entry: each side's MODE at dispatch or call, folded through the MODE
+  // writes on every path to the cutpoint. A bit the fold cannot determine is not guessed.
+  const EntryMode emo = entry_mode(om, anchor_index(c.o), mo);
+  const EntryMode emn = entry_mode(nm, anchor_index(c.n), mn);
+  k.mode_old = emo.value;
+  k.mode_new = emn.value;
+  k.mode_unknown_old = emo.unknown;
+  k.mode_unknown_new = emn.unknown;
+  k.sources.push_back(
+      {"mode_old/mode_new = MODE at region entry: old " + emo.how + "; new " + emn.how,
+       "MODE dataflow from the entry MODE (kernel descriptor's compute_pgm_rsrc1, "
+       "assembler defaults without one, or the function's entry MODE)"});
+  if (!k.mode_known() && region.status == RegionStatus::Ready) {
+    region.status = RegionStatus::Inconclusive;
+    region.reason = "INCONCLUSIVE_MODE: MODE at the region entry is not known (old bits " +
+                    hex32(k.mode_unknown_old) + ", new bits " + hex32(k.mode_unknown_new) +
+                    " unknown): the region is not run with a guessed MODE";
+  }
   k.declared_writes_old = union_writes(om, c.o);
   k.declared_writes_new = union_writes(nm, c.n); // physical new naming (effect model)
   k.wide_reads = union_wide_reads(om, c.o) | to_old(union_wide_reads(nm, c.n), inv_in);
@@ -1507,6 +1567,281 @@ void record_composition(RegionPair &region, const EqState &s, const std::string 
   }
 }
 
+// ---------------------------------------------------------------------------
+// MODE at the region entry (docs/reference.md "MODE at the region entry"): a forward
+// must-analysis of MODE's known bits on each side's own CFG, from the MODE at dispatch or
+// call. The writers are those RocJITsu executes: s_setreg_b32/s_setreg_imm32_b32 on
+// HW_REG_MODE, s_round_mode, s_denorm_mode, s_set_vgpr_msb, s_set_gpr_idx_on/off,
+// s_setvskip and the branch-stack forks/joins. s_setreg_b32 writes a known value only
+// when its SGPR is a known constant on every path (the known-bits transfer functions,
+// plus s_getreg_b32 of MODE). A call leaves MODE unknown: AMDGPUUsage ("On exit from a
+// function", MODE register) keeps it only "unless the function changed the rounding mode
+// on behalf of the program", and its other fields are "TBD".
+
+struct ModeFacts {
+  uint32_t entry = 0;          ///< MODE at the function entry.
+  std::vector<Bits> before;    ///< MODE's known bits before each instruction.
+  std::vector<bool> reached;   ///< The analysis reached the instruction.
+  std::vector<size_t> writers; ///< Instructions that write MODE (calls included).
+  std::vector<bool> known;     ///< Per writer: it wrote known bits only.
+};
+
+struct ModeState {
+  BitsState regs; ///< Known bits of the scalar locations; regs.top = not reached.
+  Bits mode;
+  bool operator==(const ModeState &) const = default;
+};
+
+ModeState mode_meet(const ModeState &a, const ModeState &b) {
+  if (a.regs.top)
+    return b;
+  if (b.regs.top)
+    return a;
+  return {bits_meet(a.regs, b.regs), {a.mode.kz & b.mode.kz, a.mode.ko & b.mode.ko}};
+}
+
+/// gfx1250: an S_SETREG write to MODE takes the VGPR MSBs (MODE[19:12]) from the source's
+/// unshifted bits [19:12], whatever the field (RocJITsu's hwreg.cpp, LLVM's
+/// SetregVGPRMSBFixup).
+bool setreg_vgpr_msb_fixup(const Target &t) {
+  const IsaTargetRegistry &registry = default_isa_target_registry();
+  const IsaGpuTargetDescription *gpu = registry.find_gpu_target_by_code_object_id(t.name);
+  if (!gpu)
+    if (const IsaTargetDescriptor *d = registry.find(t.arch))
+      gpu = registry.find_default_gpu_target(*d);
+  return gpu && gpu->capabilities.setreg_vgpr_msb_fixup;
+}
+
+/// The location a scalar operand selector names (SOPK sdst field), nullopt for others.
+std::optional<unsigned> selector_loc(unsigned sel, const Target &t) {
+  if (sel < t.sgprs())
+    return sel;
+  if (sel == 106)
+    return kLocVccLo;
+  if (sel == 107)
+    return kLocVccHi;
+  if (static_cast<int>(sel) == t.m0_selector())
+    return kLocM0;
+  if (sel == 126)
+    return kLocExecLo;
+  if (sel == 127)
+    return kLocExecHi;
+  return std::nullopt;
+}
+
+enum class ModeWrite { None, Known, Unknown };
+
+/// One instruction: MODE first (its sources are read before anything is written), then
+/// the scalar locations.
+ModeWrite mode_step(const InstRef &ref, ModeState &s, const Target &t, bool msb_fixup) {
+  if (s.regs.top)
+    return ModeWrite::None;
+  const std::string_view mn = ref.mnemonic;
+  const uint32_t w0 = ref.words.empty() ? 0u : ref.words[0];
+  const uint32_t simm16 = w0 & 0xffffu;
+  const bool mode_hwreg = (simm16 & 0x3fu) == 1u; // HW_REG_MODE (HW_REG_WAVE_MODE on GFX12)
+  const uint32_t off = (simm16 >> 6) & 31u;
+  const uint32_t size = std::min(((simm16 >> 11) & 31u) + 1u, 32u - off);
+  const uint32_t field = size == 32 ? ~0u : (1u << size) - 1u;
+  const Bits before = s.mode;
+  ModeWrite wrote = ModeWrite::None;
+  auto insert = [&](uint32_t mask, const Bits &value) {
+    s.mode.kz = (s.mode.kz & ~mask) | (value.kz & mask);
+    s.mode.ko = (s.mode.ko & ~mask) | (value.ko & mask);
+    wrote = ((value.kz | value.ko) & mask) == mask && wrote != ModeWrite::Unknown
+                ? ModeWrite::Known
+                : ModeWrite::Unknown;
+  };
+  const bool call = ref.inst && (ref.inst->flags() & INDIRECT_CALL) != 0;
+  if (!ref.inst) {
+    // Comment-only inline asm: no instruction runs.
+  } else if ((mn == "s_setreg_b32" || mn == "s_setreg_imm32_b32") && mode_hwreg) {
+    Bits src;
+    if (mn == "s_setreg_imm32_b32") {
+      if (ref.words.size() > 1)
+        src = exact(ref.words[1]);
+    } else if (const unsigned sel = (w0 >> 16) & 0x7fu;
+               static_cast<int>(sel) == t.null_selector()) {
+      src = exact(0);
+    } else if (const auto loc = selector_loc(sel, t)) {
+      src = s.regs.v[*loc];
+    }
+    insert(field << off, Bits{src.kz << off, src.ko << off});
+    if (msb_fixup)
+      insert(0xff000u, src);
+  } else if (mn == "s_round_mode") {
+    insert(0xfu, exact(w0 & 0xfu));
+  } else if (mn == "s_denorm_mode") {
+    insert(0xf0u, exact((w0 & 0xfu) << 4));
+  } else if (mn == "s_set_vgpr_msb") {
+    const uint32_t v = w0 & 0xffu; // S_SET_VGPR_MSB layout; MODE[19:12] rotates it by 2
+    insert(0xff000u, exact((((v << 2) | (v >> 6)) & 0xffu) << 12));
+  } else if (mn == "s_set_gpr_idx_on" || mn == "s_set_gpr_idx_off") {
+    insert(1u << 27, exact(mn == "s_set_gpr_idx_on" ? 1u << 27 : 0u));
+  } else if (mn == "s_setvskip") {
+    insert(1u << 28, Bits{});
+  } else if (mn.starts_with("s_cbranch_join") || mn.starts_with("s_cbranch_g_fork") ||
+             mn.starts_with("s_cbranch_i_fork")) {
+    insert(7u << 29, Bits{}); // the branch-stack pointer
+  } else if (call) {
+    insert(~0u, Bits{});
+  }
+  // Scalar locations.
+  if (call || ref.fx.unknown_effect) {
+    s.regs = bits_unknown();
+    return wrote;
+  }
+  const auto computed = transfer_bits(ref, s.regs, t);
+  for (unsigned l = 0; l < kNumLocs; ++l)
+    if (ref.fx.writes.test(l))
+      s.regs.v[l] = {};
+  if (computed) {
+    for (unsigned l = 0; l < kNumLocs; ++l)
+      if (l != kLocScc && ref.fx.writes.test(l))
+        s.regs.v[l] = *computed;
+  } else if (mn == "s_getreg_b32" && mode_hwreg) {
+    if (const auto dst = selector_loc((w0 >> 16) & 0x7fu, t))
+      s.regs.v[*dst] = {((before.kz >> off) & field) | ~field, (before.ko >> off) & field};
+  }
+  return wrote;
+}
+
+ModeFacts analyse_mode(const KernelModel &m) {
+  const auto &insts = m.insts();
+  const auto &blocks = m.blocks();
+  const Target &target = m.artifact().target;
+  const bool msb_fixup = setreg_vgpr_msb_fixup(target);
+  ModeFacts f;
+  f.entry = initial_mode(m.artifact());
+  f.before.assign(insts.size(), exact(f.entry));
+  f.reached.assign(insts.size(), true);
+  // A side without a MODE write keeps the entry MODE everywhere.
+  {
+    bool any = false;
+    for (const InstRef &ref : insts) {
+      ModeState probe{bits_unknown(), exact(f.entry)};
+      any = any || mode_step(ref, probe, target, msb_fixup) != ModeWrite::None;
+    }
+    if (!any)
+      return f;
+  }
+  const size_t nb = blocks.size();
+  ModeState init{bits_unknown(), exact(f.entry)};
+  // A call returns to the instruction after it, which may not be a CFG successor.
+  std::vector<std::vector<uint32_t>> returns_from(nb);
+  std::vector<bool> call_block(nb, false);
+  for (uint32_t b = 0; b < nb; ++b) {
+    const InstRef &last = insts[blocks[b].end - 1];
+    if (last.inst && (last.inst->flags() & INDIRECT_CALL) != 0) {
+      call_block[b] = true;
+      if (blocks[b].end < insts.size())
+        returns_from[insts[blocks[b].end].block].push_back(b);
+    }
+  }
+  std::vector<ModeState> out(nb);
+  // With unresolved control flow an unknown edge may enter anywhere: every instruction
+  // also sees what leaves the blocks with unknown successors (calls return as above).
+  auto unknown_edges = [&] {
+    ModeState u;
+    for (uint32_t b = 0; b < nb; ++b)
+      if (blocks[b].unknown_successor && !call_block[b])
+        u = mode_meet(u, out[b]);
+    return u;
+  };
+  auto block_in = [&](uint32_t b) {
+    ModeState in = b == 0 ? init : ModeState{};
+    for (uint32_t p : blocks[b].predecessors)
+      in = mode_meet(in, out[p]);
+    for (uint32_t p : returns_from[b])
+      in = mode_meet(in, out[p]);
+    return in;
+  };
+  auto run = [&](uint32_t b, ModeState s, const ModeState &u, bool record) {
+    for (size_t i = blocks[b].first; i < blocks[b].end; ++i) {
+      if (!m.cfg_complete())
+        s = mode_meet(s, u);
+      if (record) {
+        f.before[i] = s.mode;
+        f.reached[i] = !s.regs.top;
+      }
+      const ModeWrite w = mode_step(insts[i], s, target, msb_fixup);
+      if (record && w != ModeWrite::None) {
+        f.writers.push_back(i);
+        f.known.push_back(w == ModeWrite::Known);
+      }
+    }
+    return s;
+  };
+  bool changed = true;
+  for (unsigned round = 0; changed && round < 4096; ++round) {
+    changed = false;
+    const ModeState u = unknown_edges();
+    for (uint32_t b = 0; b < nb; ++b) {
+      const ModeState o = run(b, block_in(b), u, false);
+      if (!(o == out[b])) {
+        out[b] = o;
+        changed = true;
+      }
+    }
+  }
+  const ModeState u = unknown_edges();
+  for (uint32_t b = 0; b < nb; ++b)
+    run(b, block_in(b), u, true);
+  return f;
+}
+
+/// Writer @p w can run before instruction @p a.
+bool runs_before(const KernelModel &m, size_t w, size_t a) {
+  const uint32_t bw = m.insts()[w].block, ba = m.insts()[a].block;
+  if (bw != ba)
+    return m.reaches(bw, ba);
+  if (w < a)
+    return true;
+  for (uint32_t s : m.blocks()[bw].successors)
+    if (m.reaches(s, ba))
+      return true;
+  return !m.cfg_complete();
+}
+
+EntryMode entry_mode(const KernelModel &m, size_t anchor, const ModeFacts *facts) {
+  EntryMode e;
+  if (!facts) {
+    e.value = initial_mode(m.artifact());
+    e.how = hex32(e.value) + " (the MODE at the function entry, where the region starts)";
+    return e;
+  }
+  const bool reached = anchor < facts->before.size() && facts->reached[anchor];
+  const Bits b = reached ? facts->before[anchor] : Bits{};
+  e.unknown = ~(b.kz | b.ko);
+  e.value = b.ko & ~e.unknown;
+  std::string writes;
+  size_t listed = 0, more = 0;
+  for (size_t k = 0; k < facts->writers.size(); ++k) {
+    const size_t w = facts->writers[k];
+    if (anchor >= m.insts().size() || !runs_before(m, w, anchor))
+      continue;
+    if (listed == 6) {
+      ++more;
+      continue;
+    }
+    const InstRef &ref = m.insts()[w];
+    const bool call = ref.inst && (ref.inst->flags() & INDIRECT_CALL) != 0;
+    writes += (listed++ ? ", " : "") + hex64(ref.pc) + " '" + ref.text + "'" +
+              (call               ? " (a call: MODE afterwards is not guaranteed)"
+               : !facts->known[k] ? " (value not known)"
+                                  : "");
+  }
+  if (more)
+    writes += ", and " + std::to_string(more) + " more";
+  e.how = hex32(e.value) +
+          (e.unknown ? " with bits " + hex32(e.unknown) + " unknown" : std::string()) +
+          (reached ? "" : " (not reached by the analysis)") + " from the entry MODE " +
+          hex32(facts->entry) +
+          (writes.empty() ? std::string(", no MODE write before the region")
+                          : " and the MODE writes before the region: " + writes);
+  return e;
+}
+
 } // namespace
 
 PlanResult plan_regions(const KernelModel &old_model, const KernelModel &new_model,
@@ -1605,9 +1940,10 @@ PlanResult plan_regions(const KernelModel &old_model, const KernelModel &new_mod
       if (!step_back(old_model, new_model, diff, c))
         break;
 
-  // 4. Build base regions.
+  // 4. Build base regions, with each side's MODE at their entry.
+  const ModeFacts mode_old = analyse_mode(old_model), mode_new = analyse_mode(new_model);
   for (size_t r = 0; r < merged.size(); ++r) {
-    RegionPair region = build_region(old_model, new_model, merged[r], options,
+    RegionPair region = build_region(old_model, new_model, &mode_old, &mode_new, merged[r], options,
                                      "r" + std::to_string(r), {}, {}, &diff);
     if (region.status != RegionStatus::Ready)
       result.unresolved.push_back({"region", region.reason, region.id});
@@ -1662,7 +1998,7 @@ PlanResult plan_regions(const KernelModel &old_model, const KernelModel &new_mod
         for (size_t i = 0; i < f; ++i)
           step_forward(old_model, new_model, diff, v);
         RegionPair variant =
-            build_region(old_model, new_model, v, options,
+            build_region(old_model, new_model, &mode_old, &mode_new, v, options,
                          result.regions[r].id + ".ctx-b" + std::to_string(v.before) + "f" +
                              std::to_string(v.after),
                          {}, {}, &diff);
@@ -1892,8 +2228,8 @@ PlanResult plan_regions(const KernelModel &old_model, const KernelModel &new_mod
       c.n = {0, base.new_side.end, base.new_side.cut};
       c.hunks = base.hunks;
       c.before = static_cast<uint32_t>(base.old_side.begin);
-      RegionPair d =
-          build_region(old_model, new_model, c, options, base.id + ".diag-entry", {}, {}, &diff);
+      RegionPair d = build_region(old_model, new_model, nullptr, nullptr, c, options,
+                                  base.id + ".diag-entry", {}, {}, &diff);
       d.parent = base.id;
       const auto entry_block = [](const KernelModel &m, const RegionSide &s) {
         const size_t a = s.begin < s.end ? s.begin : s.cut;
@@ -1935,7 +2271,7 @@ PlanResult plan_regions(const KernelModel &old_model, const KernelModel &new_mod
     }
     PlanOptions fo = options;
     fo.max_region_insts = options.max_function_insts;
-    RegionPair f = build_region(old_model, new_model, c, fo, "f0", {}, {}, &diff);
+    RegionPair f = build_region(old_model, new_model, nullptr, nullptr, c, fo, "f0", {}, {}, &diff);
     auto returns = [](const KernelModel &m) {
       const InstRef &last = m.insts().back();
       return last.fx.control_flow && !last.fx.branch;
@@ -2108,8 +2444,9 @@ PlanResult plan_manual_region(const KernelModel &old_model, const KernelModel &n
              std::to_string(hunk.new_begin) + "," + std::to_string(hunk.new_end) + "))",
          ""});
   }
-  RegionPair region = build_region(old_model, new_model, c, options, "m0", manual.entry_map,
-                                   manual.exit_map, &diff);
+  const ModeFacts mode_old = analyse_mode(old_model), mode_new = analyse_mode(new_model);
+  RegionPair region = build_region(old_model, new_model, &mode_old, &mode_new, c, options, "m0",
+                                   manual.entry_map, manual.exit_map, &diff);
   RegionContract &k = region.contract;
   k.composition = "NOT_CHECKED";
   k.sources.push_back(

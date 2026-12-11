@@ -64,9 +64,13 @@ struct Aggregate {
                                           const std::vector<RegionResult> &results);
 
 /// @brief Library form of `rj_isa_diff test`: returns the results.json document.
+/// @param case_out When set, receives @p data with this run's widened regions (the
+/// expansion variants that resolve a base region's local mismatch) inserted after the
+/// regions they widen; `rj_isa_diff test` writes it back to case.json.
 [[nodiscard]] Json test_case(const CaseData &data, const TestOptions &options,
                              const std::string &region_filter,
-                             std::vector<RegionResult> *results_out = nullptr);
+                             std::vector<RegionResult> *results_out = nullptr,
+                             CaseData *case_out = nullptr);
 
 /// @brief Read case.json from a case directory.
 [[nodiscard]] std::optional<CaseData> read_case_dir(const std::string &dir, std::string &error);

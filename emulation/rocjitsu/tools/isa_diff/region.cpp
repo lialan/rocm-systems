@@ -92,6 +92,12 @@ Json RegionPair::to_json() const {
     j.set("context_before", context_before);
     j.set("context_after", context_after);
   }
+  if (!widens.empty()) {
+    j.set("widens", widens);
+    j.set("widening", widening);
+  }
+  if (!widened_by.empty())
+    j.set("widened_by", widened_by);
   Json hj = Json::array();
   for (size_t h : hunks)
     hj.push(static_cast<uint64_t>(h));
@@ -118,6 +124,9 @@ std::optional<RegionPair> RegionPair::from_json(const Json &j, std::string &erro
   r.parent = j["parent"].as_string();
   r.context_before = static_cast<uint32_t>(j["context_before"].as_uint());
   r.context_after = static_cast<uint32_t>(j["context_after"].as_uint());
+  r.widens = j["widens"].as_string();
+  r.widened_by = j["widened_by"].as_string();
+  r.widening = j["widening"];
   for (const Json &h : j["hunks"].items())
     r.hunks.push_back(h.as_uint());
   if (!side_from_json(j["old"], r.old_side, error) || !side_from_json(j["new"], r.new_side, error))

@@ -179,6 +179,8 @@ struct RegionResult {
   std::string resolution;
   std::string resolved_by; ///< Variant id with no mismatch, if any.
   ContractStatus resolved_contract = ContractStatus::Unresolved;
+  /// The result of a widened region (case.json `widens`): the base region it widens.
+  std::string widens;
   CoverageScope resolved_coverage = CoverageScope::NotEstablished;
   Json expansion_tried = Json::array(); ///< Summary of each variant tested.
   /// Handoff 13: a region whose contract carries derived prefix constraints is also run

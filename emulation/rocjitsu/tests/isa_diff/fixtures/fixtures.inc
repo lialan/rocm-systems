@@ -614,3 +614,71 @@ inline const std::vector<uint32_t> k_vmorder_new = {0xdc508000, 0x01020000, 0xdc
 // global_store_dword v0, v6, s[0:1]
 // s_endpgm
 inline const std::vector<uint32_t> k_vmearly_new = {0xdc508000, 0x01020000, 0xdc508004, 0x05020000, 0xbf8c0f71, 0x68040705, 0xbf8c0f70, 0x680c0302, 0xdc708000, 0x00000600, 0xbf810000};
+
+// s_setreg_imm32_b32 hwreg(HW_REG_MODE, 4, 4), 0
+// s_lshl_b32 s4, s2, 1
+// s_store_dword s4, s[0:1], 0x0
+// s_endpgm
+inline const std::vector<uint32_t> k_mode_setreg_old = {0xba001901, 0x00000000, 0x8e048102, 0xc0420100, 0x00000000, 0xbf810000};
+
+// s_setreg_imm32_b32 hwreg(HW_REG_MODE, 4, 4), 0
+// s_lshl_b32 s4, s2, 2
+// s_store_dword s4, s[0:1], 0x0
+// s_endpgm
+inline const std::vector<uint32_t> k_mode_setreg_new = {0xba001901, 0x00000000, 0x8e048202, 0xc0420100, 0x00000000, 0xbf810000};
+
+// s_mov_b32 s8, 0x7
+// s_setreg_b32 hwreg(HW_REG_MODE, 0, 2), s8
+// s_lshl_b32 s4, s2, 1
+// s_store_dword s4, s[0:1], 0x0
+// s_endpgm
+inline const std::vector<uint32_t> k_mode_sgpr_old = {0xbe880087, 0xb9080801, 0x8e048102, 0xc0420100, 0x00000000, 0xbf810000};
+
+// s_mov_b32 s8, 0x7
+// s_setreg_b32 hwreg(HW_REG_MODE, 0, 2), s8
+// s_lshl_b32 s4, s2, 2
+// s_store_dword s4, s[0:1], 0x0
+// s_endpgm
+inline const std::vector<uint32_t> k_mode_sgpr_new = {0xbe880087, 0xb9080801, 0x8e048202, 0xc0420100, 0x00000000, 0xbf810000};
+
+// s_setreg_b32 hwreg(HW_REG_MODE, 0, 2), s8
+// s_lshl_b32 s4, s2, 1
+// s_store_dword s4, s[0:1], 0x0
+// s_endpgm
+inline const std::vector<uint32_t> k_mode_unknown_old = {0xb9080801, 0x8e048102, 0xc0420100, 0x00000000, 0xbf810000};
+
+// s_setreg_b32 hwreg(HW_REG_MODE, 0, 2), s8
+// s_lshl_b32 s4, s2, 2
+// s_store_dword s4, s[0:1], 0x0
+// s_endpgm
+inline const std::vector<uint32_t> k_mode_unknown_new = {0xb9080801, 0x8e048202, 0xc0420100, 0x00000000, 0xbf810000};
+
+// s_cmp_eq_u32 s3, 0
+// s_cbranch_scc1 BB0
+// s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 2), 1
+// BB0:
+// s_lshl_b32 s4, s2, 1
+// s_store_dword s4, s[0:1], 0x0
+// s_endpgm
+inline const std::vector<uint32_t> k_mode_join_old = {0xbf068003, 0xbf850002, 0xba000801, 0x00000001, 0x8e048102, 0xc0420100, 0x00000000, 0xbf810000};
+
+// s_cmp_eq_u32 s3, 0
+// s_cbranch_scc1 BB0
+// s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 2), 1
+// BB0:
+// s_lshl_b32 s4, s2, 2
+// s_store_dword s4, s[0:1], 0x0
+// s_endpgm
+inline const std::vector<uint32_t> k_mode_join_new = {0xbf068003, 0xbf850002, 0xba000801, 0x00000001, 0x8e048202, 0xc0420100, 0x00000000, 0xbf810000};
+
+// s_swappc_b64 s[30:31], s[8:9]
+// s_lshl_b32 s4, s2, 1
+// s_store_dword s4, s[0:1], 0x0
+// s_endpgm
+inline const std::vector<uint32_t> k_mode_call_old = {0xbe9e1e08, 0x8e048102, 0xc0420100, 0x00000000, 0xbf810000};
+
+// s_swappc_b64 s[30:31], s[8:9]
+// s_lshl_b32 s4, s2, 2
+// s_store_dword s4, s[0:1], 0x0
+// s_endpgm
+inline const std::vector<uint32_t> k_mode_call_new = {0xbe9e1e08, 0x8e048202, 0xc0420100, 0x00000000, 0xbf810000};
