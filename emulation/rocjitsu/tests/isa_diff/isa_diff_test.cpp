@@ -611,6 +611,7 @@ TEST(IsaDiffValidator, DependentHunksMergeInsteadOfPassingIndependently) {
 TEST(IsaDiffValidator, RenamingWithoutValueMappingIsInconclusive) {
   PlanOptions regions_only;
   regions_only.whole_function = false;
+  regions_only.merge_unmapped = false;
   CaseData d = analyze(k_rename_old, k_rename_new, regions_only);
   ASSERT_GE(d.regions.size(), 2u);
   EXPECT_EQ(d.regions[0].status, RegionStatus::Inconclusive);
@@ -618,9 +619,37 @@ TEST(IsaDiffValidator, RenamingWithoutValueMappingIsInconclusive) {
   TestRun r = run(d);
   EXPECT_EQ(r.overall(), "INCONCLUSIVE");
   // Without a cut there is no mapping to justify: the whole function passes.
-  TestRun whole = run(analyze(k_rename_old, k_rename_new));
+  PlanOptions no_unmapped;
+  no_unmapped.merge_unmapped = false;
+  TestRun whole = run(analyze(k_rename_old, k_rename_new, no_unmapped));
   EXPECT_EQ(whole.overall(), "NO_MISMATCH_FOUND");
   EXPECT_EQ(whole.report["overall"]["resolved_by"].as_string(), "whole_function");
+}
+
+TEST(IsaDiffValidator, UnmappedExitMergesWithTheRegionsAfterIt) {
+  // The renaming crosses a block: r0's continuations read different SGPRs. With
+  // merge_unmapped (the default) r0 runs on through the later changed blocks to the first
+  // exit that pairs, so the regions alone pass, without the whole function.
+  PlanOptions regions_only;
+  regions_only.whole_function = false;
+  CaseData d = analyze(k_rename_old, k_rename_new, regions_only);
+  ASSERT_EQ(d.regions.size(), 1u);
+  const RegionPair &m = d.regions[0];
+  EXPECT_EQ(m.status, RegionStatus::Ready) << m.reason;
+  EXPECT_GE(m.hunks.size(), 2u);
+  bool noted = false;
+  for (const auto &s : m.contract.sources)
+    noted |= s.source == "planner merge_unmapped";
+  EXPECT_TRUE(noted);
+  TestRun r = run(d);
+  EXPECT_EQ(r.overall(), "NO_MISMATCH_FOUND");
+  EXPECT_EQ(r.results[0].test_status, TestStatus::NoMismatchFound);
+  // A wrong renaming downstream is still a mismatch in the merged region.
+  std::vector<uint32_t> wrong = k_rename_new;
+  ASSERT_EQ(wrong[5], 0x80060508u); // s_add_u32 s6, s8, s5
+  wrong[5] = 0x80060509u;           // s_add_u32 s6, s9, s5
+  TestRun bad = run(analyze(k_rename_old, wrong, regions_only), 200);
+  EXPECT_NE(bad.overall(), "NO_MISMATCH_FOUND");
 }
 
 TEST(IsaDiffValidator, UnknownSuccessorDescriptorAndUncoveredChangesKeepScopePartial) {
@@ -1326,7 +1355,9 @@ TEST(IsaDiffComposition, UntestedUpstreamChangeMattersOnlyIfItReachesTheEntryRel
   EXPECT_TRUE(names_s4);
 
   // Renamed registers: the downstream region's inputs come from inconclusive regions.
-  CaseData rename = analyze(k_rename_old, k_rename_new);
+  PlanOptions no_unmapped;
+  no_unmapped.merge_unmapped = false;
+  CaseData rename = analyze(k_rename_old, k_rename_new, no_unmapped);
   ASSERT_EQ(rename.regions.size(), 3u);
   EXPECT_EQ(rename.regions[2].contract.composition, "FAILS");
   EXPECT_EQ(rename.regions[2].contract.status, ContractStatus::Unresolved);
@@ -1892,6 +1923,7 @@ TEST(IsaDiffDiagnostics, EntryPrefixRegionsRunOnlyWhenRequestedAndStayOutOfTheVe
   ASSERT_TRUE(back) << error;
   EXPECT_EQ(back->diagnostics.size(), 1u);
   // A region behind control flow, or with SMEM in the prefix, is reported, not run.
+  opt.merge_unmapped = false;
   CaseData rename = analyze(k_rename_old, k_rename_new, opt);
   bool not_entry = false;
   for (const auto &r : rename.diagnostics)

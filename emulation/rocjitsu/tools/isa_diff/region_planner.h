@@ -32,6 +32,10 @@ struct PlanOptions {
   size_t max_expansions = 64; ///< Common instructions added per direction, at most.
   size_t context_insts = 0;   ///< Manual backward context for every base region.
   bool merge_same_block = true;
+  /// Merge a region whose exit has no justified relation (continuation liveness differs,
+  /// INCONCLUSIVE_MAPPING) with the regions after it, up to the first merged span that is
+  /// READY (docs/reference.md "Merged regions").
+  bool merge_unmapped = true;
   /// Precompute expansion variants (backward and/or forward common context) that `test`
   /// tries automatically when a base region shows a local mismatch.
   bool auto_expand = true;

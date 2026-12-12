@@ -73,6 +73,8 @@ rj_isa_diff analyze --old old.hsaco --new new.hsaco --kernel my_kernel --out cas
 #   [--max-region N]    region length limit (default 256)
 #   [--max-expansions N]  common instructions added per direction by variants (64)
 #   [--no-merge]        do not merge hunks that share a basic block
+#   [--no-merge-unmapped]  do not merge a region whose exit has no justified mapping
+#                       with the regions after it ("Merged regions")
 #   [--no-derive-constraints]  no known-bits constraints from the common prefix
 #   [--max-analysis-ms N]  planning time limit (stop rule); hitting it => UNRESOLVED
 #   [--manual-region old:B-E,new:B-E]  hand-written region (at most ASSUMED)
@@ -268,6 +270,27 @@ region, so a consumer of `regions` and the results alone can tell what to prove:
 - `analyze` never writes widened regions. Each `test` run derives them again for the
   regions it tests (stale ones are replaced), and rewrites `case.json` only when this
   changes it. `--region <widened id>` tests one on its own.
+
+## Merged regions
+
+A base region whose two continuations read different locations at its exit has no
+justified exit relation: INCONCLUSIVE_MAPPING ("continuation liveness differs at the
+region exit"). The code that consumes the difference is further on, typically changed code
+in a later block (old computes a value before a branch that new computes after it).
+`analyze` merges such a region with the base regions after it (`merge_unmapped`, on by
+default; `--no-merge-unmapped` turns it off):
+- The merged span runs from the region's start to the end of a later base region, with
+  the common code between them. Each gap must be common P0 code on both sides.
+- It takes the first such span, in order, that is READY: one entry, direct branches only,
+  and paired exits (`region_flow`; a branch to the final `s_endpgm` exits at the region's
+  end). A span that stops on anything other than INCONCLUSIVE_MAPPING ends the search,
+  and then nothing is merged.
+- The merged region replaces the base regions it covers. Regions are numbered after the
+  merge (`r0`, `r1`, ...), so a merged region has an ordinary id. It covers the hunks of
+  every region in it, and its contract names the merge in `sources` (source
+  `planner merge_unmapped`).
+- A region that is READY on its own is never merged, so cases without an unmapped exit
+  plan exactly as before.
 
 ## MODE at region entry
 

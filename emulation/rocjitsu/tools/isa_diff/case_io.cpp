@@ -279,6 +279,7 @@ std::optional<CaseData> analyze_artifacts(const Artifact &old_artifact,
   opts.set("max_expansions", static_cast<uint64_t>(options.max_expansions));
   opts.set("context_insts", static_cast<uint64_t>(options.context_insts));
   opts.set("merge_same_block", options.merge_same_block);
+  opts.set("merge_unmapped", options.merge_unmapped);
   opts.set("derive_constraints", options.derive_constraints);
   opts.set("max_analysis_us", options.max_analysis_us);
   opts.set("diagnostic_entry_prefix", options.diagnostic_entry_prefix);

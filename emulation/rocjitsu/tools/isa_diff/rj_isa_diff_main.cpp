@@ -36,6 +36,7 @@ const char *kUsage =
     "                      [--old-llvm-bin DIR] [--new-llvm-bin DIR]  (per-side llc/llvm-mc)\n"
     "                      [--old-kernel NAME] [--new-kernel NAME] [--context N]\n"
     "                      [--max-region N] [--max-expansions N] [--no-merge]\n"
+    "                      [--no-merge-unmapped]\n"
     "                      [--no-derive-constraints] [--max-analysis-ms N]\n"
     "                      [--manual-region old:B-E,new:B-E [--map s4=s8,...]\n"
     "                       [--entry-map s4=s8,...] [--exit-map s4=s8,...]]\n"
@@ -181,7 +182,8 @@ const std::vector<std::string> kPlanFlags = {
     "--return-masks", "--entry-sgprs",        "--target",         "--wave-size",
     "--mattr",        "--calling-convention", "--return-sgprs",   "--return-sgpr-masks",
     "--old-mattr",    "--new-mattr"};
-const std::vector<std::string> kPlanSwitches = {"--no-merge", "--no-derive-constraints",
+const std::vector<std::string> kPlanSwitches = {"--no-merge", "--no-merge-unmapped",
+                                                "--no-derive-constraints",
                                                 "--diagnostic-entry-prefix", "--no-whole-function"};
 
 std::optional<PlanOptions> parse_plan(const Args &a) {
@@ -197,6 +199,7 @@ std::optional<PlanOptions> parse_plan(const Args &a) {
   plan.max_region_insts = *max_region;
   plan.max_expansions = *max_exp;
   plan.merge_same_block = !a.is_switch("--no-merge");
+  plan.merge_unmapped = !a.is_switch("--no-merge-unmapped");
   plan.derive_constraints = !a.is_switch("--no-derive-constraints");
   plan.manual_region = a.get("--manual-region");
   plan.register_map = a.get("--map");

@@ -26,6 +26,8 @@ struct Candidate {
   std::vector<size_t> hunks;
   size_t expansions = 0;
   uint32_t before = 0, after = 0; ///< Common context added (variants).
+  /// Base candidates merged into this one (step 4a: an unmapped exit); 1 = not merged.
+  size_t merged_from = 1;
 };
 
 /// The block a (possibly empty) side span executes in.
@@ -1942,9 +1944,63 @@ PlanResult plan_regions(const KernelModel &old_model, const KernelModel &new_mod
 
   // 4. Build base regions, with each side's MODE at their entry.
   const ModeFacts mode_old = analyse_mode(old_model), mode_new = analyse_mode(new_model);
+
+  // 4a. A region whose two continuations read different locations at its exit has no
+  // justified exit relation (INCONCLUSIVE_MAPPING): the code that consumes the difference is
+  // further on, typically changed code in a later block. Merge it with the regions after it,
+  // with the common code between them, up to the first merged span that is READY (one entry,
+  // direct branches, paired exits: region_flow). Nothing is merged when no such span exists.
+  if (options.merge_unmapped && merged.size() > 1) {
+    auto unmapped = [](const RegionPair &p) {
+      return p.status == RegionStatus::Inconclusive &&
+             p.reason.find("continuation liveness differs at the region exit") != std::string::npos;
+    };
+    std::vector<Candidate> out;
+    for (size_t r = 0; r < merged.size();) {
+      const RegionPair base = build_region(old_model, new_model, &mode_old, &mode_new, merged[r],
+                                           options, "probe", {}, {}, &diff);
+      size_t next = r + 1;
+      Candidate keep = merged[r];
+      if (unmapped(base)) {
+        Candidate c = merged[r];
+        for (size_t j = r + 1; j < merged.size(); ++j) {
+          if (first_non_p0(old_model, merged[j - 1].o.end, merged[j].o.begin, "old") ||
+              first_non_p0(new_model, merged[j - 1].n.end, merged[j].n.begin, "new"))
+            break;
+          c.o.end = merged[j].o.end;
+          c.o.cut = merged[j].o.cut;
+          c.n.end = merged[j].n.end;
+          c.n.cut = merged[j].n.cut;
+          c.after = merged[j].after;
+          c.hunks.insert(c.hunks.end(), merged[j].hunks.begin(), merged[j].hunks.end());
+          const RegionPair probe = build_region(old_model, new_model, &mode_old, &mode_new, c,
+                                                options, "probe", {}, {}, &diff);
+          if (probe.status == RegionStatus::Ready) {
+            c.merged_from = j - r + 1;
+            keep = c;
+            next = j + 1;
+            break;
+          }
+          if (!unmapped(probe) && probe.reason.rfind("INCONCLUSIVE_MAPPING", 0) != 0)
+            break;
+        }
+      }
+      out.push_back(std::move(keep));
+      r = next;
+    }
+    merged = std::move(out);
+  }
+
   for (size_t r = 0; r < merged.size(); ++r) {
     RegionPair region = build_region(old_model, new_model, &mode_old, &mode_new, merged[r], options,
                                      "r" + std::to_string(r), {}, {}, &diff);
+    if (merged[r].merged_from > 1)
+      region.contract.sources.push_back(
+          {"merged region: the first of " + std::to_string(merged[r].merged_from) +
+               " consecutive base regions had no justified exit relation (continuation "
+               "liveness differs), so this region runs through to the first exit that pairs, "
+               "with the common code between them",
+           "planner merge_unmapped"});
     if (region.status != RegionStatus::Ready)
       result.unresolved.push_back({"region", region.reason, region.id});
     result.regions.push_back(std::move(region));

@@ -1267,6 +1267,9 @@
                 "merge_same_block": {
                   "type": "boolean"
                 },
+                "merge_unmapped": {
+                  "type": "boolean"
+                },
                 "derive_constraints": {
                   "type": "boolean"
                 },
